@@ -1649,23 +1649,32 @@ static bool ensure_wifi_short_connect(bool& opened_by_sync) {
     return false;
 }
 
-// 底部 6px 局部同步进度条（仅刷新屏幕最底边 8px 细条，绝不闪动正文，0=清除隐藏）
+// 底部清晰同步进度条（局部刷新 y=932..954，绝不闪动正文，纯黑框+黑填充，0=清除恢复底栏）
 static void draw_sync_bottom_bar(int pct) {
     bool dark = g_v2.dark_mode && (g_screen == SCR_READING);
     uint16_t bg = dark ? COL_V2_BLACK : COL_V2_WHITE;
     uint16_t fg = dark ? COL_V2_WHITE : COL_V2_BLACK;
-    uint16_t tr = dark ? COL_V2_DARK_TRACK : COL_V2_LIGHT_GRAY;
-    int by = SCREEN_H - 10;
+    int bx = 28, by = SCREEN_H - 26, bw = SCREEN_W - 56, bh = 14;
     M5.Display.setEpdMode(epd_mode_t::epd_fast);
     while (M5.Display.displayBusy()) delay(1);
     if (pct <= 0) {
-        M5.Display.fillRect(28, by, SCREEN_W - 56, 6, bg);
+        M5.Display.fillRect(bx - 2, by - 2, bw + 4, bh + 4, bg);
+        // 恢复阅读页底部的 3px 全宽阅读进度条
+        if (g_screen == SCR_READING && !g_pages.empty()) {
+            uint16_t track_bg = dark ? COL_V2_DARK_TRACK : COL_V2_LIGHT_GRAY;
+            M5.Display.fillRect(28, SCREEN_H - 18, bw, 3, track_bg);
+            int fw = max(4, (int)((long)bw * (g_page + 1) / g_pages.size()));
+            M5.Display.fillRect(28, SCREEN_H - 18, fw, 3, fg);
+        }
+        M5.Display.display(bx - 2, by - 2, bw + 4, bh + 4);
         return;
     }
-    int bw = SCREEN_W - 56;
-    int fw = max(8, bw * constrain(pct, 0, 100) / 100);
-    M5.Display.fillRect(28, by, bw, 6, tr);
-    M5.Display.fillRect(28, by, fw, 6, fg);
+    int fw = max(12, (bw - 4) * constrain(pct, 0, 100) / 100);
+    M5.Display.fillRoundRect(bx, by, bw, bh, 7, bg);
+    M5.Display.drawRoundRect(bx, by, bw, bh, 7, fg);
+    M5.Display.drawRoundRect(bx + 1, by + 1, bw - 2, bh - 2, 6, fg);
+    M5.Display.fillRoundRect(bx + 2, by + 2, fw, bh - 4, 5, fg);
+    M5.Display.display(bx - 2, by - 2, bw + 4, bh + 4);
 }
 
 // 后台非阻塞云端进度拉取（开机秒开/唤醒秒醒时在后台跑，完全不卡界面操作！）
@@ -1759,7 +1768,11 @@ static void apply_bg_pull_sync_if_ready() {
             progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         } else {
             Serial.printf("[后台同步] 本地已是最新 (本地 ch=%d, 云端 ch=%d)\n", g_ch_idx + 1, cloud_ch_idx + 1);
-            if (g_screen == SCR_READING && !g_reader_menu_open) draw_sync_bottom_bar(0);
+            if (g_screen == SCR_READING && !g_reader_menu_open) {
+                draw_sync_bottom_bar(100);
+                delay(350);
+                draw_sync_bottom_bar(0);
+            }
         }
     }
     g_bg_sync_pct = 0;
@@ -1852,7 +1865,7 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
 
     if (show_bar) {
         draw_sync_bottom_bar(100);
-        delay(120);
+        delay(350);
         draw_sync_bottom_bar(0);
     }
     // 按需短连省电：阅读中同步完成且本章已缓存时，立即断 Wi-Fi 射频
