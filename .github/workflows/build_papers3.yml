@@ -53,20 +53,47 @@ jobs:
                       shutil.copy2(f, target)
                       print(f"[PATCH] M5GFX overlay: {rel}")
 
-          # 2. Patch framework-espidf tinyusb Kconfig
-          kconfig_patch = pathlib.Path("tinyusb.Kconfig").read_text(encoding="utf-8")
+          # 2. Patch framework-espidf tinyusb Kconfig (ensure config TINYUSB_ENABLED exists)
+          extra_kconfig = """
+          menu "TinyUSB MSC (Mass Storage Class) Extra configuration"
+              config TINYUSB_ENABLED
+                  bool "Enable TinyUSB device"
+                  default y
+              config TINYUSB_MSC_LUN_COUNT
+                  int "Number of logical units (LUN)"
+                  default 1
+              config TINYUSB_MSC_VENDOR_ID
+                  string "Vendor ID string"
+                  default "ESP32"
+              config TINYUSB_MSC_PRODUCT_ID
+                  string "Product ID string"
+                  default "MSC Disk"
+              config TINYUSB_MSC_SERIAL
+                  string "Serial number string"
+                  default "123456789"
+              config TINYUSB_MSC_DEBUG
+                  bool "Enable MSC debug output"
+                  default n
+          endmenu
+          """
           for idf_dir in pio_pkgs.glob("framework-espidf*"):
               tusb_dir = idf_dir / "components" / "tinyusb"
               if tusb_dir.exists():
                   kcfg = tusb_dir / "Kconfig"
                   if kcfg.exists():
                       txt = kcfg.read_text(encoding="utf-8")
-                      if "TINYUSB_MSC_ENABLED" not in txt:
-                          kcfg.write_text(txt + "\n" + kconfig_patch + "\n", encoding="utf-8")
-                          print(f"[PATCH] Appended tinyusb.Kconfig to {kcfg}")
+                      if "config TINYUSB_ENABLED" not in txt:
+                          kcfg.write_text(txt + "\n" + extra_kconfig + "\n", encoding="utf-8")
+                          print(f"[PATCH] Appended CONFIG_TINYUSB_ENABLED to {kcfg}")
                   else:
-                      kcfg.write_text(kconfig_patch + "\n", encoding="utf-8")
+                      kcfg.write_text(pathlib.Path("tinyusb.Kconfig").read_text(encoding="utf-8") + "\n", encoding="utf-8")
                       print(f"[PATCH] Created {kcfg}")
+
+          # Clean stale sdkconfig.h if present in cache so Kconfig changes take effect
+          stale_cfg = pathlib.Path(".pio/build/PaperS3/config/sdkconfig.h")
+          if stale_cfg.exists():
+              stale_cfg.unlink()
+              print("[PATCH] Removed stale sdkconfig.h")
 
           # 3. Patch framework-arduinoespressif32 CMakeLists.txt to require tinyusb
           for ard_dir in pio_pkgs.glob("framework-arduinoespressif32*"):
