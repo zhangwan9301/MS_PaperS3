@@ -9,6 +9,8 @@ struct SettingsV2 {
     bool auto_rotate_180 = true;     // 功能7: 180° 倒握自动旋转
     bool custom_lock_img = false;    // 功能8: 锁屏画面 (false=书封面, true=SD /pic/ 自选图)
     bool ble_pager_enabled = false;  // 功能9: 蓝牙翻页器开关
+    int  margin_mode = 1;            // v2.2: 左右边距/行宽 (0=宽行24px, 1=标准40px, 2=窄行56px)
+    bool show_underline = true;      // v2.2: 每行文字下方浅色虚线（书格辅助线）
 };
 
 extern SettingsV2 g_v2;

@@ -71,7 +71,8 @@ static int g_fast_count = 0;          // 快刷计数（每 N 次插一次全刷
 static unsigned long g_last_progsave_ms = 0; // 进度本地保存节流
 static unsigned long g_last_activity = 0;    // 最后操作时间（闲置自动休眠用）
 #define AUTO_SLEEP_MS (5UL * 60 * 1000)      // 闲置 5 分钟自动休眠
-#define UI_FONT_PATH "/font/霞鹜文楷_大.bin" // 界面/菜单固定字体（霞鹜文楷）
+#define UI_FONT_PATH "/font/霞鹜文楷30.bin"   // v2.2: 30px 精致 UI 字体（绝不超出按钮框，缺失时自动回退 _大.bin）
+#define UI_FONT_FALLBACK "/font/霞鹜文楷_大.bin"
 static EdcFont g_ui_font;                    // UI 字体（固定，保证菜单永远可显示）
 static EdcFont g_read_font;                  // 正文字体（阅读页内可切换，只影响正文）
 static String g_read_font_path = UI_FONT_PATH; // 当前正文字体路径（字体选择页打勾用）
@@ -95,10 +96,11 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect = true);
 struct TouchPoint { int16_t x, y, dx, dy; bool is_swipe; };
 static QueueHandle_t g_touch_q = nullptr;
 
-// 触摸采集任务：10ms 高频采集，区分短按与水平滑动（|dx|>=45）
+// 触摸采集任务：10ms 高频采集，手指按下即响应点击（超跟手！），按下后横向拖超 55px 才判滑动
 static void touch_task(void*) {
     bool pressing = false;
-    int16_t sx = 0, sy = 0, lx = 0, ly = 0;
+    bool sent_swipe = false;
+    int16_t sx = 0, sy = 0;
     unsigned long last_evt_ms = 0;
     while (true) {
         M5.update();
@@ -106,22 +108,26 @@ static void touch_task(void*) {
             auto& t = M5.Touch.getDetail();
             if (t.wasPressed()) {
                 pressing = true;
-                sx = lx = t.x;
-                sy = ly = t.y;
-            } else if (pressing && t.isPressed()) {
-                lx = t.x;
-                ly = t.y;
-            } else if (pressing && t.wasReleased()) {
-                pressing = false;
+                sent_swipe = false;
+                sx = t.x; sy = t.y;
                 unsigned long now = millis();
-                if (now - last_evt_ms > 55) { // FT3267 55ms 去抖
+                if (now - last_evt_ms > 70) {
                     last_evt_ms = now;
-                    int16_t dx = lx - sx;
-                    int16_t dy = ly - sy;
-                    bool swipe = (abs(dx) >= 45 && abs(dx) > abs(dy));
-                    TouchPoint pt{ sx, sy, dx, dy, swipe };
+                    TouchPoint pt{ sx, sy, 0, 0, false };
                     xQueueSend(g_touch_q, &pt, 0);
                 }
+            } else if (pressing && !sent_swipe && t.isPressed()) {
+                int16_t dx = t.x - sx;
+                int16_t dy = t.y - sy;
+                if (abs(dx) >= 60 && abs(dx) > abs(dy) * 2) {
+                    sent_swipe = true;
+                    last_evt_ms = millis();
+                    TouchPoint pt{ sx, sy, dx, dy, true };
+                    xQueueSend(g_touch_q, &pt, 0);
+                }
+            } else if (t.wasReleased()) {
+                pressing = false;
+                sent_swipe = false;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -935,8 +941,10 @@ static String resolve_img(const String& ref) {
 
 // ---------- 版式参数（v0.2.9：行距/段距/首行缩进可调，存 config.json） ----------
 // 中文排版规范：版心左右等宽居中；段首缩进两个中文字符；段间距 > 行间距
-#define BODY_MARGIN 32                            // 黄金左右留白 32px（视觉舒展）
-static int page_max_w()     { return SCREEN_W - 2 * BODY_MARGIN; }
+// 动态左右边距（行宽可调）：0=宽行(24px), 1=标准(40px), 2=窄行(56px)
+static int body_margin()    { return (g_v2.margin_mode == 0) ? 24 : (g_v2.margin_mode == 2) ? 56 : 40; }
+#define BODY_MARGIN body_margin()
+static int page_max_w()     { return SCREEN_W - 2 * body_margin(); }
 static int ui_line_h()      { return (g_ui_font.loaded() ? g_ui_font.fontHeight() : 22) + 12; }
 
 // 行距档位：0=紧凑(+12) 1=标准(+18，约1.5x黄金行距) 2=宽松(+26)
@@ -1532,8 +1540,8 @@ static bool ensure_wifi_short_connect(bool& opened_by_sync) {
     opened_by_sync = false;
     if (WiFi.status() == WL_CONNECTED) return true;
     if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) return false;
-    Serial.println("[同步] 短连 WiFi（限时 7s）...");
-    if (WR.connectWiFiMulti(7000)) {
+    Serial.println("[同步] 短连 WiFi（限时 3.5s）...");
+    if (WR.connectWiFiMulti(3500)) {
         g_offline_mode = false;
         opened_by_sync = true;
         v2_rtc_sync_from_ntp();
@@ -1788,22 +1796,15 @@ static void open_book(int shelf_idx, int ch_idx_1based = 1) {
     open_chapter(ch_idx_1based - 1);
 }
 
-// ---------- v2 两级智能休眠：浅睡双击秒醒 + (满1小时且电量<30% 或 满48小时)彻底断电 ----------
+// ---------- v2.2 两级智能休眠：先瞬间画锁屏(0卡顿) → 再静默同步 → 断电浅睡 ----------
 static void enter_sleep() {
-    Serial.println("[睡眠] 准备进入休眠...");
+    Serial.println("[睡眠] 瞬间进入休眠...");
     g_reader_menu_open = false;
     g_center_tap_pending = false;
 
-    // 1. 休眠前先精准同步一次进度（不覆盖手机，推完即断 WiFi）
+    // 1. 先立刻保存本地进度与 state.json，并 0 等待立即把锁屏画面刷上屏（解决“双击休眠卡很久”！）
     if (g_cur_book.bookId.length()) {
         progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
-        sync_with_cloud(true, true);
-    }
-    if (WR.cookiesDirty()) { WR.saveCookiesToConfig(); WR.clearCookiesDirty(); }
-
-    // 2. 绘制锁屏画面（支持 SD /pic/ 自定义壁纸 或 当前书封面）
-    canvas.fillSprite(COL_V2_WHITE);
-    if (g_cur_book.bookId.length()) {
         JsonDocument doc;
         doc["bookId"] = g_cur_book.bookId;
         doc["c"] = g_ch_idx;
@@ -1812,6 +1813,7 @@ static void enter_sleep() {
         if (w) { serializeJson(doc, w); w.close(); }
     }
 
+    canvas.fillSprite(COL_V2_WHITE);
     int drawn = 0;
     if (g_v2.custom_lock_img) {
         String wall = v2_find_custom_lock_image();
@@ -1832,12 +1834,17 @@ static void enter_sleep() {
         drawUIBold(t, (SCREEN_W - textWidthUI(t)) / 2, SCREEN_H - 110);
     }
     String hint = "已休眠 · 双击屏幕唤醒";
-    drawUIGray(hint, (SCREEN_W - textWidthUI(hint)) / 2, SCREEN_H - 58, 120);
+    drawUI(hint, (SCREEN_W - textWidthUI(hint)) / 2, SCREEN_H - 58);
 
     epd_flush(epd_mode_t::epd_quality);
     M5.Display.waitDisplay();
-    delay(1200);
     M5.Display.sleep();
+
+    // 2. 屏幕已经锁好定格后，再静默做最后一次进度同步（用户完全无感），推完立刻断 WiFi 进浅睡
+    if (g_cur_book.bookId.length() && g_pending_sync) {
+        sync_with_cloud(true, true);
+    }
+    if (WR.cookiesDirty()) { WR.saveCookiesToConfig(); WR.clearCookiesDirty(); }
     WiFi.disconnect(true, false);
 
     // 3. 浅睡循环：每 1 小时静默唤醒一次测电量；满足 (1h且<30%) 或 (48h) 则彻底断电 powerOff
@@ -2134,6 +2141,15 @@ static bool render_page_into(M5Canvas& dst, int page_idx, bool allow_net_img, bo
                 } else {
                     drawReadStyleTo(dst, line, BODY_MARGIN + indent, y, st, dark);
                 }
+                // v2.2: 可选每行下方浅色书格虚线（像纸质笔记本/EDC Book 格子线，看书不串行）
+                if (g_v2.show_underline && st == 0) {
+                    int uy = y + (g_read_font.loaded() ? g_read_font.fontHeight() : 32) + 5;
+                    uint16_t ucol = dark ? COL_V2_DARK_TRACK : COL_V2_LIGHT_GRAY;
+                    int x1 = BODY_MARGIN, x2 = SCREEN_W - BODY_MARGIN;
+                    for (int ux = x1; ux < x2; ux += 6) {
+                        dst.drawFastHLine(ux, uy, 2, ucol);
+                    }
+                }
                 y += blh;
             }
             cur.off = end;
@@ -2212,10 +2228,11 @@ static void draw_reader_quick_menu() {
     }
 }
 
-// 后台预渲染下一页到 8MB PSRAM 画布，让下次翻页实现 0ms 绘制 + ~250ms 瞬时推屏
+// 后台预渲染下一页到 8MB PSRAM 画布（触摸优先：若队列里已有新点按则直接让路不阻塞！）
 static void prerender_next_page() {
     g_prerender_valid = false;
     if (!g_next_canvas_ok || g_screen != SCR_READING || g_reader_menu_open) return;
+    if (g_touch_q && uxQueueMessagesWaiting(g_touch_q) > 0) return; // 触摸优先，绝不抢占翻页！
     int np = g_page + 1;
     if (np >= (int)g_pages.size()) return;
     bool has_img = false;
@@ -2274,8 +2291,8 @@ static void turn_page(int delta) {
     g_pending_sync = true; // 记为本地新进度，退出/休眠时统一短连推云端（翻页过程 0 联网）
 
     bool do_full = (g_fast_count % max(4, g_v2.full_refresh_every) == 0);
-    // 用 epd_fast 替代 epd_fastest：既快(~300ms)又能把上一页抗锯齿字彻底擦干净，消除残影
-    epd_mode_t mode = do_full ? epd_mode_t::epd_quality : epd_mode_t::epd_fast;
+    // v2.2: 用 epd_text 抗锯齿文字专用波形：平滑无锯齿 + 干净擦净上一页无残影！
+    epd_mode_t mode = do_full ? epd_mode_t::epd_quality : epd_mode_t::epd_text;
 
     unsigned long t0 = millis();
     // 命中 PSRAM 预渲染缓存：直接 0ms 推屏！
@@ -2301,17 +2318,19 @@ static void turn_page(int delta) {
     Serial.printf("[翻页] %d/%d 渲染+推送 %lu ms\n", g_page + 1, (int)g_pages.size(), t1 - t0);
 }
 
-// ---------- v2 阅读与设备设置面板（功能 3~9 一屏全集成） ----------
+// ---------- v2.2 阅读与设备设置面板（高对比纯黑文字 + 新增行宽边距与行下虚线） ----------
 static void draw_seg_pills_v2(int x, int y, const char* const* opts, int count, int active_idx, int pw, int gap) {
     int cx = x;
+    int fh = g_ui_font.loaded() ? g_ui_font.fontHeight() : 30;
+    int ty = y + max(2, (40 - fh) / 2);
     for (int i = 0; i < count; i++) {
         if (i == active_idx) {
             canvas.fillRoundRect(cx, y, pw, 40, 20, COL_V2_BLACK);
-            drawUIWhiteOnBlack(opts[i], cx + (pw - textWidthUI(opts[i])) / 2, y + 4);
+            drawUIWhiteOnBlack(opts[i], cx + (pw - textWidthUI(opts[i])) / 2, ty);
         } else {
             canvas.fillRoundRect(cx, y, pw, 40, 20, COL_V2_WHITE);
-            canvas.drawRoundRect(cx, y, pw, 40, 20, COL_V2_LIGHT_GRAY);
-            drawUIGray(opts[i], cx + (pw - textWidthUI(opts[i])) / 2, y + 4, 95);
+            canvas.drawRoundRect(cx, y, pw, 40, 20, COL_V2_BLACK);
+            drawUI(opts[i], cx + (pw - textWidthUI(opts[i])) / 2, ty);
         }
         cx += pw + gap;
     }
@@ -2321,63 +2340,76 @@ static void render_settings() {
     g_screen = SCR_SETTINGS;
     canvas.fillSprite(COL_V2_WHITE);
 
-    drawUIBold("‹ 返回阅读", 24, 20);
+    drawUIBold("‹ 返回阅读", 24, 18);
     String title = "阅读与设备设置";
-    drawUIGray(title, SCREEN_W - 28 - textWidthUI(title), 20, 95);
-    canvas.drawFastHLine(24, 68, SCREEN_W - 48, COL_V2_LIGHT_GRAY);
+    drawUIBold(title, SCREEN_W - 28 - textWidthUI(title), 18);
+    canvas.drawFastHLine(24, 62, SCREEN_W - 48, COL_V2_BLACK);
 
-    // 分组 1：显示与刷新（功能 3、4）
-    int y = 86;
-    drawUIGray("显示与刷新", 28, y, 145);
-    y += 40;
-    canvas.drawRoundRect(24, y, SCREEN_W - 48, 148, 14, COL_V2_LIGHT_GRAY);
-    drawUI("深色模式（黑底白字）", 44, y + 20);
-    draw_v2_switch(canvas, SCREEN_W - 102, y + 22, g_v2.dark_mode);
-    canvas.drawFastHLine(44, y + 72, SCREEN_W - 88, COL_V2_LIGHT_GRAY);
-    drawUI("全刷间隔", 44, y + 94);
+    // 分组 1：排版与显示（行宽/虚线/深色/全刷间隔）
+    int y = 76;
+    drawUIBold("排版与显示", 28, y);
+    y += 38;
+    canvas.drawRoundRect(24, y, SCREEN_W - 48, 260, 14, COL_V2_BLACK);
+    drawUI("行宽（边距）", 42, y + 16);
+    static const char* M_OPTS[3] = { "宽", "中", "窄" };
+    draw_seg_pills_v2(256, y + 12, M_OPTS, 3, g_v2.margin_mode, 76, 10);
+    canvas.drawFastHLine(42, y + 64, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+
+    drawUI("行下浅色虚线", 42, y + 80);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 82, g_v2.show_underline);
+    canvas.drawFastHLine(42, y + 128, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+
+    drawUI("深色模式", 42, y + 144);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 146, g_v2.dark_mode);
+    canvas.drawFastHLine(42, y + 192, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+
+    drawUI("全刷间隔", 42, y + 208);
     static const char* FR_OPTS[4] = { "4", "6", "10", "15" };
     int fr_idx = (g_v2.full_refresh_every == 4) ? 0 : (g_v2.full_refresh_every == 10) ? 2 : (g_v2.full_refresh_every == 15) ? 3 : 1;
-    draw_seg_pills_v2(200, y + 90, FR_OPTS, 4, fr_idx, 70, 8);
+    draw_seg_pills_v2(204, y + 204, FR_OPTS, 4, fr_idx, 70, 8);
 
-    // 分组 2：交互与握持（功能 5、6、7）
-    y += 172;
-    drawUIGray("交互与握持", 28, y, 145);
-    y += 40;
-    canvas.drawRoundRect(24, y, SCREEN_W - 48, 222, 14, COL_V2_LIGHT_GRAY);
-    drawUI("翻页习惯", 44, y + 20);
+    // 分组 2：交互与握持（左右手/自动翻页/180°倒握）
+    y += 276;
+    drawUIBold("交互与握持", 28, y);
+    y += 38;
+    canvas.drawRoundRect(24, y, SCREEN_W - 48, 196, 14, COL_V2_BLACK);
+    drawUI("翻页习惯", 42, y + 16);
     static const char* HAND_OPTS[2] = { "右手", "左手" };
-    draw_seg_pills_v2(314, y + 18, HAND_OPTS, 2, g_v2.left_hand_mode ? 1 : 0, 90, 10);
-    canvas.drawFastHLine(44, y + 74, SCREEN_W - 88, COL_V2_LIGHT_GRAY);
-    drawUI("自动翻页", 44, y + 94);
+    draw_seg_pills_v2(314, y + 12, HAND_OPTS, 2, g_v2.left_hand_mode ? 1 : 0, 90, 10);
+    canvas.drawFastHLine(42, y + 64, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+
+    drawUI("自动翻页", 42, y + 80);
     static const char* AUTO_OPTS[4] = { "关", "6s", "10s", "15s" };
     int at_idx = (g_v2.auto_turn_sec == 6) ? 1 : (g_v2.auto_turn_sec == 10) ? 2 : (g_v2.auto_turn_sec == 15) ? 3 : 0;
-    draw_seg_pills_v2(200, y + 90, AUTO_OPTS, 4, at_idx, 70, 8);
-    canvas.drawFastHLine(44, y + 148, SCREEN_W - 88, COL_V2_LIGHT_GRAY);
-    drawUI("180° 倒握自动旋转", 44, y + 168);
-    draw_v2_switch(canvas, SCREEN_W - 102, y + 170, g_v2.auto_rotate_180);
+    draw_seg_pills_v2(204, y + 76, AUTO_OPTS, 4, at_idx, 70, 8);
+    canvas.drawFastHLine(42, y + 128, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
-    // 分组 3：外设与锁屏（功能 8、9）
-    y += 246;
-    drawUIGray("外设与锁屏", 28, y, 145);
-    y += 40;
-    canvas.drawRoundRect(24, y, SCREEN_W - 48, 156, 14, COL_V2_LIGHT_GRAY);
-    drawUI("蓝牙翻页器（BLE）", 44, y + 20);
-    draw_v2_switch(canvas, SCREEN_W - 102, y + 22, g_v2.ble_pager_enabled);
-    canvas.drawFastHLine(44, y + 76, SCREEN_W - 88, COL_V2_LIGHT_GRAY);
-    drawUI("锁屏画面", 44, y + 98);
+    drawUI("180° 倒握旋转", 42, y + 144);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 146, g_v2.auto_rotate_180);
+
+    // 分组 3：外设与锁屏（蓝牙/自选壁纸）
+    y += 212;
+    drawUIBold("外设与锁屏", 28, y);
+    y += 38;
+    canvas.drawRoundRect(24, y, SCREEN_W - 48, 132, 14, COL_V2_BLACK);
+    drawUI("蓝牙翻页器", 42, y + 16);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 18, g_v2.ble_pager_enabled);
+    canvas.drawFastHLine(42, y + 64, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+
+    drawUI("锁屏画面", 42, y + 80);
     static const char* LOCK_OPTS[2] = { "书封面", "自选图" };
-    draw_seg_pills_v2(250, y + 94, LOCK_OPTS, 2, g_v2.custom_lock_img ? 1 : 0, 120, 12);
+    draw_seg_pills_v2(256, y + 76, LOCK_OPTS, 2, g_v2.custom_lock_img ? 1 : 0, 118, 12);
 
-    String tip = "锁屏自选图读取 SD /pic/ 目录";
-    drawUIGray(tip, (SCREEN_W - textWidthUI(tip)) / 2, SCREEN_H - 56, 145);
+    // 底部提示（纯黑清晰）
+    String tip = "字体与行距可在菜单「版式」中实时调整";
+    drawUI(tip, (SCREEN_W - textWidthUI(tip)) / 2, SCREEN_H - 44);
 
-    epd_flush(epd_mode_t::epd_fast);
+    epd_flush(epd_mode_t::epd_text);
     if (g_touch_q) xQueueReset(g_touch_q);
 }
 
 static void handle_settings_touch(int x, int y) {
-    // 顶部返回阅读
-    if (y < 76) {
+    if (y < 70) {
         g_screen = SCR_READING;
         g_reader_menu_open = false;
         invalidate_prerender();
@@ -2385,42 +2417,53 @@ static void handle_settings_touch(int x, int y) {
         return;
     }
     bool changed = false;
-    // 分组 1 (y=126..274)
-    if (y >= 126 && y < 198) {
+    bool need_repaginate = false;
+    // 分组 1: y = 114 .. 374
+    if (y >= 114 && y < 178 && x >= 240) {
+        g_v2.margin_mode = constrain((x - 256) / 86, 0, 2);
+        changed = true; need_repaginate = true;
+    } else if (y >= 178 && y < 242) {
+        g_v2.show_underline = !g_v2.show_underline;
+        changed = true;
+    } else if (y >= 242 && y < 306) {
         g_v2.dark_mode = !g_v2.dark_mode;
         changed = true;
-    } else if (y >= 198 && y <= 274 && x >= 190) {
-        int idx = constrain((x - 200) / 78, 0, 3);
+    } else if (y >= 306 && y <= 374 && x >= 196) {
+        int idx = constrain((x - 204) / 78, 0, 3);
         const int vals[4] = { 4, 6, 10, 15 };
         g_v2.full_refresh_every = vals[idx];
         changed = true;
     }
-    // 分组 2 (y=338..560)
-    else if (y >= 338 && y < 412 && x >= 300) {
+    // 分组 2: y = 428 .. 624
+    else if (y >= 428 && y < 492 && x >= 300) {
         g_v2.left_hand_mode = (x >= 410);
         changed = true;
-    } else if (y >= 412 && y < 486 && x >= 190) {
-        int idx = constrain((x - 200) / 78, 0, 3);
+    } else if (y >= 492 && y < 556 && x >= 196) {
+        int idx = constrain((x - 204) / 78, 0, 3);
         const int vals[4] = { 0, 6, 10, 15 };
         g_v2.auto_turn_sec = vals[idx];
         g_last_auto_turn_ms = millis();
         changed = true;
-    } else if (y >= 486 && y <= 560) {
+    } else if (y >= 556 && y <= 624) {
         g_v2.auto_rotate_180 = !g_v2.auto_rotate_180;
         changed = true;
     }
-    // 分组 3 (y=624..780)
-    else if (y >= 624 && y < 700) {
+    // 分组 3: y = 678 .. 810
+    else if (y >= 678 && y < 742) {
         g_v2.ble_pager_enabled = !g_v2.ble_pager_enabled;
         ble_pager_set_enabled(g_v2.ble_pager_enabled);
         changed = true;
-    } else if (y >= 700 && y <= 780 && x >= 240) {
-        g_v2.custom_lock_img = (x >= 376);
+    } else if (y >= 742 && y <= 816 && x >= 240) {
+        g_v2.custom_lock_img = (x >= 380);
         changed = true;
     }
 
     if (changed) {
         v2_settings_save();
+        if (need_repaginate) {
+            paginate_current();
+            g_page = constrain(g_page, 0, max(0, (int)g_pages.size() - 1));
+        }
         invalidate_prerender();
         render_settings();
     }
@@ -3035,8 +3078,10 @@ void setup() {
     v2_settings_load();
     ble_pager_set_enabled(g_v2.ble_pager_enabled);
     if (storage_sd_ok()) {
-        if (g_ui_font.load(UI_FONT_PATH)) {
-            Serial.printf("[font] UI %s 字高=%d\n", UI_FONT_PATH, g_ui_font.fontHeight());
+        // 优先加载 30px 精致 UI 字体（绝不超出胶囊按钮框），缺失时回退 _大.bin
+        const char* ui_path = SD.exists(UI_FONT_PATH) ? UI_FONT_PATH : UI_FONT_FALLBACK;
+        if (g_ui_font.load(ui_path)) {
+            Serial.printf("[font] UI %s 字高=%d\n", ui_path, g_ui_font.fontHeight());
         } else {
             Serial.println("[font] UI 字体加载失败（菜单将缺中文）");
         }
@@ -3046,17 +3091,17 @@ void setup() {
         } else if (SD.exists("/font/霞鹜文楷36.bin")) {
             g_read_font_path = "/font/霞鹜文楷36.bin";
         } else {
-            g_read_font_path = UI_FONT_PATH;
+            g_read_font_path = UI_FONT_FALLBACK;
         }
         if (!g_read_font.load(g_read_font_path.c_str()) ||
             g_read_font.fontHeight() < 8 || g_read_font.fontHeight() > 200) {
             Serial.println("[font] 正文字体加载失败/异常，回滚文楷");
-            g_read_font.load(UI_FONT_PATH);
-            g_read_font_path = UI_FONT_PATH;
+            g_read_font.load(UI_FONT_FALLBACK);
+            g_read_font_path = UI_FONT_FALLBACK;
         }
         Serial.printf("[font] 正文 %s 字高=%d\n", g_read_font_path.c_str(), g_read_font.fontHeight());
     }
-    // v2.1: 开机静默初始化，不反复刷 splash_status 导致狂闪；初始化完直接 1 次优雅入屏
+    show_splash(); // 恢复微信读书开机 Logo 首屏（仅刷这一次，不连刷中间状态，拒绝大白屏与狂闪）
 
     // ---- WiFi 配置检查：只判 WiFi 是否配置（未登录走后面的扫码流程，不该回配网） ----
     bool have_cfg = WR.wifi_ssid.length() > 0;

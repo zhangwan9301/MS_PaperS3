@@ -29,6 +29,9 @@ void v2_settings_load() {
         g_v2.auto_rotate_180 = doc["auto_rotate_180"] | true;
         g_v2.custom_lock_img = doc["custom_lock_img"] | false;
         g_v2.ble_pager_enabled = doc["ble_pager_enabled"] | false;
+        g_v2.margin_mode = doc["margin_mode"] | 1;
+        if (g_v2.margin_mode < 0 || g_v2.margin_mode > 2) g_v2.margin_mode = 1;
+        g_v2.show_underline = doc["show_underline"] | true;
     }
     f.close();
 }
@@ -46,6 +49,8 @@ void v2_settings_save() {
     doc["auto_rotate_180"] = g_v2.auto_rotate_180;
     doc["custom_lock_img"] = g_v2.custom_lock_img;
     doc["ble_pager_enabled"] = g_v2.ble_pager_enabled;
+    doc["margin_mode"] = g_v2.margin_mode;
+    doc["show_underline"] = g_v2.show_underline;
     serializeJson(doc, f);
     f.close();
 }
