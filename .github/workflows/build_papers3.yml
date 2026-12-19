@@ -30,6 +30,60 @@ jobs:
       - name: Install PlatformIO
         run: pip install --upgrade platformio
 
+      - name: Install project packages and libraries
+        run: pio pkg install -e PaperS3
+
+      - name: Apply M5ReadPaper M5GFX & TinyUSB build patches
+        shell: python
+        run: |
+          import pathlib, shutil
+
+          home = pathlib.Path.home()
+          pio_pkgs = home / ".platformio" / "packages"
+
+          # 1. Overlay custom M5GFX files
+          src_m5gfx = pathlib.Path("M5GFX/src")
+          dst_m5gfx = pathlib.Path(".pio/libdeps/PaperS3/M5GFX/src")
+          if src_m5gfx.exists() and dst_m5gfx.exists():
+              for f in src_m5gfx.rglob("*"):
+                  if f.is_file():
+                      rel = f.relative_to(src_m5gfx)
+                      target = dst_m5gfx / rel
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(f, target)
+                      print(f"[PATCH] M5GFX overlay: {rel}")
+
+          # 2. Patch framework-espidf tinyusb Kconfig
+          kconfig_patch = pathlib.Path("tinyusb.Kconfig").read_text(encoding="utf-8")
+          for idf_dir in pio_pkgs.glob("framework-espidf*"):
+              tusb_dir = idf_dir / "components" / "tinyusb"
+              if tusb_dir.exists():
+                  kcfg = tusb_dir / "Kconfig"
+                  if kcfg.exists():
+                      txt = kcfg.read_text(encoding="utf-8")
+                      if "TINYUSB_MSC_ENABLED" not in txt:
+                          kcfg.write_text(txt + "\n" + kconfig_patch + "\n", encoding="utf-8")
+                          print(f"[PATCH] Appended tinyusb.Kconfig to {kcfg}")
+                  else:
+                      kcfg.write_text(kconfig_patch + "\n", encoding="utf-8")
+                      print(f"[PATCH] Created {kcfg}")
+
+          # 3. Patch framework-arduinoespressif32 CMakeLists.txt to require tinyusb
+          for ard_dir in pio_pkgs.glob("framework-arduinoespressif32*"):
+              cmake = ard_dir / "CMakeLists.txt"
+              if cmake.exists():
+                  txt = cmake.read_text(encoding="utf-8")
+                  changed = False
+                  new_lines = []
+                  for line in txt.splitlines():
+                      if (line.strip().startswith("set(requires ") or line.strip().startswith("set(priv_requires ")) and "tinyusb" not in line:
+                          line = line.replace(")", " tinyusb)")
+                          changed = True
+                      new_lines.append(line)
+                  if changed:
+                      cmake.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+                      print(f"[PATCH] Patched tinyusb into {cmake}")
+
       - name: Build PaperS3 firmware
         run: pio run -e PaperS3
 
