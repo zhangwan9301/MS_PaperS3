@@ -56,23 +56,24 @@ void v2_settings_save() {
 }
 
 void v2_rtc_sync_from_ntp() {
-    // UTC+8 北京时间校时（同时保留 unix time 给微信读书签名）
-    configTime(8 * 3600, 0, "ntp.aliyun.com", "pool.ntp.org", "time.nist.gov");
+    // 统一以 UTC 校时并写入 BM8563 硬件 RTC（防止 M5.begin() 把本地时间当 UTC 导致每次重启快 8 小时）
+    configTime(0, 0, "ntp.aliyun.com", "pool.ntp.org", "time.nist.gov");
     struct tm tm_info;
     if (getLocalTime(&tm_info, 1500)) {
+        time_t now = time(nullptr);
+        struct tm utc_tm;
+        gmtime_r(&now, &utc_tm);
         if (M5.Rtc.isEnabled()) {
             m5::rtc_datetime_t dt;
-            dt.date.year = tm_info.tm_year + 1900;
-            dt.date.month = tm_info.tm_mon + 1;
-            dt.date.date = tm_info.tm_mday;
-            dt.date.weekDay = tm_info.tm_wday;
-            dt.time.hours = tm_info.tm_hour;
-            dt.time.minutes = tm_info.tm_min;
-            dt.time.seconds = tm_info.tm_sec;
+            dt.date.year = utc_tm.tm_year + 1900;
+            dt.date.month = utc_tm.tm_mon + 1;
+            dt.date.date = utc_tm.tm_mday;
+            dt.date.weekDay = utc_tm.tm_wday;
+            dt.time.hours = utc_tm.tm_hour;
+            dt.time.minutes = utc_tm.tm_min;
+            dt.time.seconds = utc_tm.tm_sec;
             M5.Rtc.setDateTime(dt);
-            Serial.printf("[RTC] NTP 校时并写入硬件时钟: %04d-%02d-%02d %02d:%02d\n",
-                          dt.date.year, dt.date.month, dt.date.date,
-                          dt.time.hours, dt.time.minutes);
+            Serial.printf("[RTC] NTP 校时(UTC+8): %02d:%02d\n", (dt.time.hours + 8) % 24, dt.time.minutes);
         }
     }
 }
@@ -82,14 +83,15 @@ String v2_get_clock_hhmm() {
     if (M5.Rtc.isEnabled()) {
         auto dt = M5.Rtc.getDateTime();
         if (dt.date.year >= 2024 && dt.date.year <= 2099) {
-            snprintf(buf, sizeof(buf), "%02d:%02d", dt.time.hours, dt.time.minutes);
+            snprintf(buf, sizeof(buf), "%02d:%02d", (dt.time.hours + 8) % 24, dt.time.minutes);
             return String(buf);
         }
     }
     time_t now = time(nullptr);
     if (now > 1700000000) {
+        now += 8 * 3600;
         struct tm tm_info;
-        localtime_r(&now, &tm_info);
+        gmtime_r(&now, &tm_info);
         snprintf(buf, sizeof(buf), "%02d:%02d", tm_info.tm_hour, tm_info.tm_min);
     }
     return String(buf);

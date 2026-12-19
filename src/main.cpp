@@ -636,8 +636,9 @@ static void net_worker(void*) {
     UploadJob uj;
     PrefetchJob pf;
     for (;;) {
-        // 章节预取优先（用户马上要看）；队列空时挂起等待
+        // 章节预取优先（用户马上要看）；队列空时挂起等待（省电断网时直接跳过）
         if (xQueueReceive(g_prefetch_q, &pf, pdMS_TO_TICKS(2000)) == pdTRUE) {
+            if (WiFi.status() != WL_CONNECTED) continue;
             net_lock();
             // 上下文仍有效才做（bookId 必须还是当前书，防"书=A、目录=B"脏配对）
             if (g_cur_book.bookId.length() && g_cur_book.bookId == pf.bookId &&
@@ -1988,16 +1989,42 @@ static void enter_sleep() {
 
     epd_flush(epd_mode_t::epd_quality);
     M5.Display.waitDisplay();
-    M5.Display.sleep();
 
     // 2. 屏幕已经锁好定格后，再静默做最后一次进度同步（用户完全无感），推完立刻断 WiFi 进浅睡
+    if (g_touch_q) xQueueReset(g_touch_q);
     if (g_cur_book.bookId.length() && g_pending_sync) {
         sync_with_cloud(true, true);
     }
     if (WR.cookiesDirty()) { WR.saveCookiesToConfig(); WR.clearCookiesDirty(); }
     WiFi.disconnect(true, false);
 
+    // 若锁屏刚同步的那 2-3 秒里用户就已经点屏想唤醒了，直接取消休眠秒醒！
+    {
+        TouchPoint early_pt;
+        if (g_touch_q && xQueueReceive(g_touch_q, &early_pt, 0) == pdTRUE) {
+            Serial.println("[睡眠] 锁屏同步期间检测到触摸，直接取消休眠秒醒！");
+            M5.Display.wakeup();
+            g_last_activity = millis();
+            g_last_auto_turn_ms = millis();
+            if (g_screen == SCR_READING && !g_pages.empty()) {
+                invalidate_prerender();
+                render_page(epd_mode_t::epd_fast, true);
+            } else {
+                show_shelf();
+            }
+            if (g_touch_q) xQueueReset(g_touch_q);
+            return;
+        }
+    }
+
+    // 等待双击休眠的手指完全抬起，避免立刻误唤醒
+    unsigned long lift_t0 = millis();
+    while (gpio_get_level(GPIO_NUM_48) == 0 && millis() - lift_t0 < 600) delay(15);
+    delay(120);
+    if (g_touch_q) xQueueReset(g_touch_q);
+
     // 3. 浅睡循环：每 1 小时静默唤醒一次测电量；满足 (1h且<30%) 或 (48h) 则彻底断电 powerOff
+    //    注意：不单独调 M5.Display.sleep()，由 M5.Power.lightSleep 统一休眠外设并保持 GPIO48 触摸中断有效！
     int sleep_hours = 0;
     Serial.println("[睡眠] 进入浅睡（双击唤醒；每小时检查电量，满1h<30%或满48h彻底断电）");
     while (true) {
@@ -2016,28 +2043,38 @@ static void enter_sleep() {
             continue;
         }
 
-        // 触摸唤醒：判断 700ms 内是否为双击（单击继续睡防口袋误触）
-        TouchPoint pt;
-        unsigned long first_press_ms = 0;
-        while (g_touch_q && xQueueReceive(g_touch_q, &pt, 0)) {
-            if (first_press_ms == 0) first_press_ms = millis();
+        // 触摸唤醒：直接用硬件 GPIO48 电平 + 触摸队列双重检测双击（100% 灵敏，单击继续睡防口袋误触）
+        if (g_touch_q) xQueueReset(g_touch_q);
+        // 第 1 步：等第一击手指抬起（GPIO48 回到高电平 1，最多等 450ms）
+        unsigned long rel_deadline = millis() + 450;
+        while (gpio_get_level(GPIO_NUM_48) == 0 && millis() < rel_deadline) {
+            delay(10);
         }
-        if (first_press_ms == 0) first_press_ms = millis();
-        unsigned long deadline = millis() + 700;
+        delay(25); // 抬手消抖
+        if (g_touch_q) xQueueReset(g_touch_q);
+
+        // 第 2 步：800ms 内检测第二击按下（GPIO48 变低电平 0 或 g_touch_q 收到点按）
+        unsigned long deadline = millis() + 800;
         bool double_tap = false;
+        TouchPoint pt;
         while (millis() < deadline) {
-            uint32_t wait_ms = min((unsigned long)50, deadline - millis());
-            if (g_touch_q && xQueueReceive(g_touch_q, &pt, pdMS_TO_TICKS(wait_ms))) {
-                if (millis() - first_press_ms > 50) {
-                    double_tap = true;
-                    break;
-                }
+            if (gpio_get_level(GPIO_NUM_48) == 0) {
+                double_tap = true;
+                break;
+            }
+            if (g_touch_q && xQueueReceive(g_touch_q, &pt, pdMS_TO_TICKS(15)) == pdTRUE) {
+                double_tap = true;
+                break;
             }
         }
         if (double_tap) {
             Serial.println("[睡眠] 检测到双击，秒醒！");
+            // 等第二击抬手再恢复界面，防止把唤醒的第二击误判成翻页
+            unsigned long rel2 = millis() + 400;
+            while (gpio_get_level(GPIO_NUM_48) == 0 && millis() < rel2) delay(10);
             break;
         }
+        Serial.println("[睡眠] 仅单击，继续浅睡防误触");
     }
 
     // 4. 唤醒恢复：立刻显示原界面（秒开不等待），后台异步同步进度不卡触摸
