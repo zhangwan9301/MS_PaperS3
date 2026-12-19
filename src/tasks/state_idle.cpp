@@ -13,6 +13,9 @@
 #include <esp_heap_caps.h>
 
 #include "current_book.h"
+#ifdef ENABLE_PROGRESS_SYNC
+#include "sync/progress_sync.h"
+#endif
 extern float font_size;
 #include "globals.h"
 #include "text/tags_handle.h"
@@ -122,6 +125,9 @@ void StateMachineTask::handleIdleState(const SystemMessage_t *msg)
         }
         else
         {
+#ifdef ENABLE_PROGRESS_SYNC
+            ProgressSync::pullAndApply(g_current_book);
+#endif
             // Display current page
             PageTurnResult result = handleReadingTouch(TouchZone::FAKE_CURRENT);
             if (result.success && result.message != nullptr && std::strcmp(result.message, "CURRENTPAGE") == 0)

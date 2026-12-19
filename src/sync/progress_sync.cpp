@@ -178,8 +178,17 @@ bool ProgressSync::ensureWiFiConnected(bool &opened_by_sync)
     {
         return true;
     }
-    if (!s_cfg.auto_connect_wifi || !g_wifi_hotspot)
+    if (!s_cfg.auto_connect_wifi)
     {
+        return false;
+    }
+    if (!g_wifi_hotspot)
+    {
+        wifi_hotspot_init();
+    }
+    if (!g_wifi_hotspot)
+    {
+        Serial.println("[SYNC] wifi_hotspot_init failed");
         return false;
     }
     if (g_wifi_hotspot->connectToWiFiFromToken())
