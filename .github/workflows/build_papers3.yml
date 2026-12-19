@@ -1,0 +1,44 @@
+name: Build PaperS3 Firmware (with WeRead Sync)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            .pio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build PaperS3 firmware
+        run: pio run -e PaperS3
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaperS3-EDCBook-Sync-Firmware
+          path: |
+            .pio/build/PaperS3/bootloader.bin
+            .pio/build/PaperS3/partitions.bin
+            .pio/build/PaperS3/firmware.bin
+            data/sync_config.example.json

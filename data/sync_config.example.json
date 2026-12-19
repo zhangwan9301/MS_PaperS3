@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "server_url": "http://192.168.1.68:8765",
+  "api_token": "change-me-to-a-strong-secret",
+  "device_id": "papers3-01",
+  "auto_connect_wifi": true,
+  "auto_pull_on_open": true,
+  "auto_push_on_sleep": true,
+  "timeout_ms": 4000
+}
+

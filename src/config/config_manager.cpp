@@ -8,6 +8,9 @@
 #include "test/per_file_debug.h"
 
 #include "current_book.h"
+#ifdef ENABLE_PROGRESS_SYNC
+#include "sync/progress_sync.h"
+#endif
 // 外部全局配置变量
 extern GlobalConfig g_config;
 #include "../globals.h"
@@ -854,6 +857,9 @@ BookHandle *config_update_current_book(const char *file_path, int16_t area_w, in
             auto old_sp = std::atomic_load(&__g_current_book_shared);
             if (old_sp && old_sp.get() != new_book)
             {
+#ifdef ENABLE_PROGRESS_SYNC
+                ProgressSync::pushProgress(old_sp.get());
+#endif
                 if (old_sp->isIndexingInProgress())
                 {
 #if DBG_CONFIG_MANAGER
@@ -883,6 +889,9 @@ BookHandle *config_update_current_book(const char *file_path, int16_t area_w, in
 
             // publish new book
             std::atomic_store(&__g_current_book_shared, new_sp);
+#ifdef ENABLE_PROGRESS_SYNC
+            ProgressSync::pullAndApply(new_book);
+#endif
             // reset autoread when switching to a new book
             autoread = false;
 #if DBG_CONFIG_MANAGER

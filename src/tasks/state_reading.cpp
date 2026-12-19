@@ -16,6 +16,9 @@
 #include <cstring>
 
 #include "current_book.h"
+#ifdef ENABLE_PROGRESS_SYNC
+#include "sync/progress_sync.h"
+#endif
 extern M5Canvas *g_canvas;
 extern GlobalConfig g_config;
 extern float font_size;
@@ -63,6 +66,9 @@ void StateMachineTask::handleReadingState(const SystemMessage_t *msg)
                                         insertAutoTagForFile(g_current_book->filePath(), tp.file_pos);
                                         g_current_book->refreshTagsCache();
                                 }
+#ifdef ENABLE_PROGRESS_SYNC
+                                ProgressSync::pushProgress(g_current_book);
+#endif
                         }
                         StateMachineTask::activateLockScreen();
                 }
@@ -391,6 +397,9 @@ void StateMachineTask::handleReadingState(const SystemMessage_t *msg)
                                         insertAutoTagForFile(g_current_book->filePath(), tp.file_pos);
                                         g_current_book->refreshTagsCache();
                                 }
+#ifdef ENABLE_PROGRESS_SYNC
+                                ProgressSync::pushProgress(g_current_book);
+#endif
                         }
                         StateMachineTask::activateLockScreen();
                         return;
