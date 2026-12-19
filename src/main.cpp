@@ -2189,7 +2189,7 @@ static void enter_sleep() {
     }
     canvas.drawFastHLine(28, SCREEN_H - 122, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
     if (g_cur_book.bookId.length()) {
-        String t = truncate_px("《" + g_cur_book.title + "》", SCREEN_W - 56);
+        String t = truncate_px(String("《") + g_cur_book.title.c_str() + "》", SCREEN_W - 56);
         drawUIBold(t, (SCREEN_W - textWidthUI(t)) / 2, SCREEN_H - 108);
     }
     String hint = "已休眠 · 双击屏幕唤醒";

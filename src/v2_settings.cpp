@@ -3,6 +3,7 @@
 #include <M5Unified.h>
 #include <SD.h>
 #include <ArduinoJson.h>
+#include <algorithm>
 #include <time.h>
 #include <esp_sntp.h>
 
@@ -40,6 +41,8 @@ void v2_settings_load() {
         }
         g_v2.refresh_mode = doc["refresh_mode"] | 0;
         if (g_v2.refresh_mode < 0 || g_v2.refresh_mode > 3) g_v2.refresh_mode = 0;
+        g_v2.poweroff_img_idx = doc["poweroff_img_idx"] | 0;
+        if (g_v2.poweroff_img_idx < 0) g_v2.poweroff_img_idx = 0;
         g_v2.poweroff_img_idx = doc["poweroff_img_idx"] | 0;
         if (g_v2.poweroff_img_idx < 0) g_v2.poweroff_img_idx = 0;
     }
