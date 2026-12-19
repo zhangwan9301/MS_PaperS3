@@ -111,7 +111,15 @@ jobs:
                       cmake.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
                       print(f"[PATCH] Patched tinyusb into {cmake}")
 
-              # 4. Ensure USB.h / USB.cpp expose global `USB` object even when ARDUINO_USB_MODE=1
+              # 4. Fix typo in Arduino core esp32-hal-tinyusb.c (CFG_TUD_ENDOINT0_SIZE -> CFG_TUD_ENDPOINT0_SIZE)
+              hal_tusb = ard_dir / "cores" / "esp32" / "esp32-hal-tinyusb.c"
+              if hal_tusb.exists():
+                  txt = hal_tusb.read_text(encoding="utf-8")
+                  if "CFG_TUD_ENDOINT0_SIZE" in txt:
+                      hal_tusb.write_text(txt.replace("CFG_TUD_ENDOINT0_SIZE", "CFG_TUD_ENDPOINT0_SIZE"), encoding="utf-8")
+                      print(f"[PATCH] Fixed CFG_TUD_ENDOINT0_SIZE typo in {hal_tusb}")
+
+              # 5. Ensure USB.h / USB.cpp expose global `USB` object even when ARDUINO_USB_MODE=1
               for fname in ("USB.h", "USB.cpp"):
                   fpath = ard_dir / "cores" / "esp32" / fname
                   if fpath.exists():
