@@ -1072,81 +1072,73 @@ static bool g_popup_menu_open = false;
 // v0.3.0：离线模式（WiFi 连不上时进书架看缓存书，不自动重连）
 static bool g_offline_mode = false;
 
-// 前向声明（enter_sleep 在文件后面定义；shelf_relogin 66 行已声明；run_provisioning_portal 在 provision.h）
+// 前向声明（enter_sleep / do_power_off 在文件后面定义；shelf_relogin 66 行已声明）
 static void enter_sleep();
+static void do_power_off();
 
-// 画弹出菜单（右上角下拉，覆盖在当前页面上，宽松间距）
+// 画弹出菜单（右上角下拉，覆盖在当前页面上，含 睡眠/关机/WiFi/登录）
 static void draw_popup_menu() {
     if (!g_popup_menu_open) return;
-    // v0.3.0：离线模式菜单项不同（重连 WiFi 替代重新登录）
-    const char* items[3];
+    const char* items[4];
     if (g_offline_mode) {
-        items[0] = "睡眠"; items[1] = "重连 WiFi"; items[2] = "WiFi 配网";
+        items[0] = "睡眠"; items[1] = "关机"; items[2] = "重连 WiFi"; items[3] = "WiFi 配网";
     } else {
-        items[0] = "睡眠"; items[1] = "WiFi 配网"; items[2] = "重新登录";
+        items[0] = "睡眠"; items[1] = "关机"; items[2] = "WiFi 配网"; items[3] = "重新登录";
     }
-    const int MW = 160, MH = 3 * 56 + 24; // 菜单宽 160，3 行各 56 + 上下边距（宽松）
+    const int MW = 164, MH = 4 * 54 + 24;
     const int MX = SCREEN_W - 20 - MW, MY = 50;
-    // 白底黑框阴影
-    canvas.fillRoundRect(MX + 3, MY + 3, MW, MH, 10, TFT_LIGHTGRAY); // 阴影
+    canvas.fillRoundRect(MX + 3, MY + 3, MW, MH, 10, TFT_LIGHTGRAY);
     canvas.fillRoundRect(MX, MY, MW, MH, 10, TFT_WHITE);
     canvas.drawRoundRect(MX, MY, MW, MH, 10, TFT_BLACK);
-    canvas.drawRoundRect(MX + 1, MY + 1, MW - 2, MH - 2, 9, TFT_BLACK); // 加粗边框
-    for (int i = 0; i < 3; i++) {
-        int iy = MY + 12 + i * 56;
-        drawUI(items[i], MX + 24, iy + 12); // 左缩进 24，行内垂直居中（宽松）
+    canvas.drawRoundRect(MX + 1, MY + 1, MW - 2, MH - 2, 9, TFT_BLACK);
+    for (int i = 0; i < 4; i++) {
+        int iy = MY + 12 + i * 54;
+        drawUI(items[i], MX + 24, iy + 10);
     }
 }
 
 // 处理弹出菜单触摸（返回 true=已处理，调用方不再继续）
 static bool handle_popup_menu_touch(int x, int y) {
     if (!g_popup_menu_open) return false;
-    const int MW = 160, MH = 3 * 56 + 24;
+    const int MW = 164, MH = 4 * 54 + 24;
     const int MX = SCREEN_W - 20 - MW, MY = 50;
-    // 点菜单外：关闭菜单
     if (x < MX || x > MX + MW || y < MY || y > MY + MH) {
         g_popup_menu_open = false;
-        return true; // 调用方重绘
+        return true;
     }
-    // 点菜单项（v0.3.0：离线模式菜单项不同）
-    int row = (y - MY - 12) / 56;
-    if (g_offline_mode) {
-        if (row == 0) { // 睡眠
-            g_popup_menu_open = false;
-            Serial.println("[菜单] 睡眠");
-            enter_sleep();
-        } else if (row == 1) { // 重连 WiFi（手动触发，成功后退出离线模式）
+    int row = (y - MY - 12) / 54;
+    if (row == 0) {
+        g_popup_menu_open = false;
+        Serial.println("[菜单] 睡眠");
+        enter_sleep();
+    } else if (row == 1) {
+        g_popup_menu_open = false;
+        Serial.println("[菜单] 关机");
+        do_power_off();
+    } else if (g_offline_mode) {
+        if (row == 2) {
             g_popup_menu_open = false;
             Serial.println("[菜单] 手动重连 WiFi");
             screen_msg("正在重连 WiFi...", "扫描可见网络");
             if (WR.connectWiFiMulti()) {
                 g_offline_mode = false;
-                Serial.println("[wifi] 重连成功，重启进在线模式");
                 screen_msg("WiFi 已连接", "重启加载书架");
-                delay(2000);
-                ESP.restart(); // 重启走正常启动流程（拉书架等）
+                delay(1500);
+                ESP.restart();
             } else {
-                Serial.println("[wifi] 重连失败，保持离线模式");
                 screen_msg("重连失败", "仍是离线模式");
                 delay(1000);
             }
-        } else if (row == 2) { // WiFi 配网
+        } else if (row == 3) {
             g_popup_menu_open = false;
-            Serial.println("[菜单] WiFi 配网");
-            run_provisioning_portal(screen_msg, ""); // 永不返回（成功后重启）
+            run_provisioning_portal(screen_msg, "");
         }
     } else {
-        if (row == 0) { // 睡眠
+        if (row == 2) {
             g_popup_menu_open = false;
-            Serial.println("[菜单] 睡眠");
-            enter_sleep();
-        } else if (row == 1) { // WiFi 配网
+            run_provisioning_portal(screen_msg, "");
+        } else if (row == 3) {
             g_popup_menu_open = false;
-            Serial.println("[菜单] WiFi 配网");
-            run_provisioning_portal(screen_msg, ""); // 永不返回（成功后重启）
-        } else if (row == 2) { // 重新登录
-            g_popup_menu_open = false;
-            Serial.println("[菜单] 重新登录");
             shelf_relogin();
         }
     }
@@ -2125,19 +2117,49 @@ static void open_book(int shelf_idx, int ch_idx_1based = 1) {
     open_chapter(ch_idx_1based - 1);
 }
 
-// ---------- v2.2 两级智能休眠：先瞬间画锁屏(0卡顿) → 再静默同步 → 断电浅睡 ----------
+// ---------- v2.9 优雅真关机（轮播 /pic/poweroff_*.jpg 壁纸 + 关机前自动同步） ----------
+static void do_power_off() {
+    Serial.println("[关机] 准备真关机，先同步进度并轮播关机壁纸...");
+    g_reader_menu_open = false;
+    g_center_tap_pending = false;
+    if (g_cur_book.bookId.length()) {
+        progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
+        if (g_pending_sync) sync_with_cloud(true, true);
+    }
+    if (WR.cookiesDirty()) { WR.saveCookiesToConfig(); WR.clearCookiesDirty(); }
+    WiFi.disconnect(true, false);
+
+    canvas.fillSprite(COL_V2_WHITE);
+    String wall = v2_next_poweroff_image();
+    int drawn = wall.length() ? img_render::draw(&canvas, wall, 0, 0, SCREEN_W, SCREEN_H - 72) : 0;
+    if (drawn <= 0) {
+        drawUIBold("微信读书", (SCREEN_W - textWidthUI("微信读书")) / 2, 400);
+    }
+    canvas.drawFastHLine(28, SCREEN_H - 70, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
+    String hint = "已关机 · 短按侧键开机";
+    drawUI(hint, (SCREEN_W - textWidthUI(hint)) / 2, SCREEN_H - 50);
+    epd_flush(epd_mode_t::epd_quality);
+    M5.Display.waitDisplay();
+    delay(80);
+    M5.Power.powerOff();
+}
+
+// ---------- v2.9 两级智能休眠：优雅默认书封(无封面时用 /pic/sleep_default.jpg) + 静默同步 + 硬件双击唤醒 ----------
 static void enter_sleep() {
     Serial.println("[睡眠] 瞬间进入休眠...");
     g_reader_menu_open = false;
     g_center_tap_pending = false;
 
-    // 1. 先立刻保存本地进度与 state.json，并 0 等待立即把锁屏画面刷上屏（解决“双击休眠卡很久”！）
+    // 1. 先立刻保存本地进度与 state.json，并 0 等待立即把锁屏画面刷上屏
     if (g_cur_book.bookId.length()) {
         progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         JsonDocument doc;
         doc["bookId"] = g_cur_book.bookId;
         doc["c"] = g_ch_idx;
         doc["p"] = g_page;
+        doc["title"] = g_cur_book.title;
+        doc["cover"] = g_cur_book.cover;
+        doc["format"] = g_format;
         File w = SD.open("/weread/state.json", "w");
         if (w) { serializeJson(doc, w); w.close(); }
     }
@@ -2147,23 +2169,31 @@ static void enter_sleep() {
     if (g_v2.custom_lock_img) {
         String wall = v2_find_custom_lock_image();
         if (wall.length()) {
-            drawn = img_render::draw(&canvas, wall, 0, 0, SCREEN_W, SCREEN_H - 96);
+            drawn = img_render::draw(&canvas, wall, 0, 0, SCREEN_W, SCREEN_H - 120);
         }
     }
     if (drawn <= 0 && g_cur_book.bookId.length()) {
         BookEntry& b = g_cur_book;
         String cp = b.cover.length() ? img_render::cached(b.cover) : "";
-        drawn = cp.length() ? img_render::draw(&canvas, cp, 0, 60, SCREEN_W, SCREEN_H - 220) : 0;
-        if (drawn <= 0) {
-            draw_v2_book_placeholder(canvas, (SCREEN_W - 220) / 2, 240, 220, 310, b.title);
+        drawn = cp.length() ? img_render::draw(&canvas, cp, 0, 24, SCREEN_W, SCREEN_H - 156) : 0;
+    }
+    // 无书封（如导入 TXT）时，优先使用 TF 卡 /pic/sleep_default.jpg 优雅水墨书封！
+    if (drawn <= 0) {
+        String def_wall = v2_find_default_sleep_image();
+        if (def_wall.length()) {
+            drawn = img_render::draw(&canvas, def_wall, 0, 0, SCREEN_W, SCREEN_H - 124);
         }
     }
+    if (drawn <= 0 && g_cur_book.bookId.length()) {
+        draw_v2_book_placeholder(canvas, (SCREEN_W - 220) / 2, 240, 220, 310, g_cur_book.title);
+    }
+    canvas.drawFastHLine(28, SCREEN_H - 122, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
     if (g_cur_book.bookId.length()) {
-        String t = truncate_px(g_cur_book.title, SCREEN_W - 56);
-        drawUIBold(t, (SCREEN_W - textWidthUI(t)) / 2, SCREEN_H - 110);
+        String t = truncate_px("《" + g_cur_book.title + "》", SCREEN_W - 56);
+        drawUIBold(t, (SCREEN_W - textWidthUI(t)) / 2, SCREEN_H - 108);
     }
     String hint = "已休眠 · 双击屏幕唤醒";
-    drawUI(hint, (SCREEN_W - textWidthUI(hint)) / 2, SCREEN_H - 58);
+    drawUI(hint, (SCREEN_W - textWidthUI(hint)) / 2, SCREEN_H - 56);
 
     epd_flush(epd_mode_t::epd_quality);
     M5.Display.waitDisplay();
@@ -2213,9 +2243,8 @@ static void enter_sleep() {
             int pct = M5.Power.getBatteryLevel();
             Serial.printf("[睡眠] 定时巡检: 已浅睡 %d 小时, 电量 %d%%\n", sleep_hours, pct);
             if ((sleep_hours >= 1 && pct >= 0 && pct < 30) || sleep_hours >= 48) {
-                Serial.println("[睡眠] 达到真休眠条件，执行 M5.Power.powerOff() 彻底断电");
-                delay(50);
-                M5.Power.powerOff(); // 彻底断电（按右侧电源键开机恢复）
+                Serial.println("[睡眠] 达到真休眠条件，切换到轮播关机壁纸并执行彻底断电");
+                do_power_off();
                 return;
             }
             continue;

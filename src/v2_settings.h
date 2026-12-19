@@ -13,6 +13,7 @@ struct SettingsV2 {
     bool show_underline = true;      // v2.2: 每行文字下方浅色虚线（书格辅助线）
     int  font_size_px = 34;          // v2.7: 统一正文字号 (26 / 30 / 34 / 38 / 44)，与字体解耦
     int  refresh_mode = 1;           // v2.7: 翻页清晰度 (0=极速epd_fast, 1=清晰epd_text, 2=无残影epd_quality)
+    int  poweroff_img_idx = 0;       // v2.9: 关机轮播壁纸索引（持久化到 SD，每次关机自动切下一张）
 };
 
 extern SettingsV2 g_v2;
@@ -32,4 +33,10 @@ int v2_check_imu_rotation(int current_rot);
 
 // 从 SD /pic/ 目录找一张自定义锁屏壁纸（jpg/png），找不到返回空串
 String v2_find_custom_lock_image();
+
+// 默认优雅书封（SD /pic/sleep_default.jpg，无封面书籍休眠时优先显示）
+String v2_find_default_sleep_image();
+
+// 关机轮播壁纸（SD /pic/poweroff_*.jpg 按顺序轮播并持久化索引）
+String v2_next_poweroff_image();
 

@@ -40,6 +40,8 @@ void v2_settings_load() {
         }
         g_v2.refresh_mode = doc["refresh_mode"] | 1;
         if (g_v2.refresh_mode < 0 || g_v2.refresh_mode > 2) g_v2.refresh_mode = 1;
+        g_v2.poweroff_img_idx = doc["poweroff_img_idx"] | 0;
+        if (g_v2.poweroff_img_idx < 0) g_v2.poweroff_img_idx = 0;
     }
     f.close();
 }
@@ -61,6 +63,7 @@ void v2_settings_save() {
     doc["show_underline"] = g_v2.show_underline;
     doc["font_size_px"] = g_v2.font_size_px;
     doc["refresh_mode"] = g_v2.refresh_mode;
+    doc["poweroff_img_idx"] = g_v2.poweroff_img_idx;
     serializeJson(doc, f);
     f.close();
 }
@@ -200,6 +203,45 @@ String v2_find_custom_lock_image() {
     static size_t idx = 0;
     String pick = imgs[idx % imgs.size()];
     idx++;
+    return pick;
+}
+
+String v2_find_default_sleep_image() {
+    if (!storage_sd_ok()) return "";
+    if (SD.exists("/pic/sleep_default.jpg")) return "/pic/sleep_default.jpg";
+    if (SD.exists("/pic/sleep_default.png")) return "/pic/sleep_default.png";
+    return "";
+}
+
+String v2_next_poweroff_image() {
+    if (!storage_sd_ok() || !SD.exists("/pic")) return "";
+    File dir = SD.open("/pic");
+    if (!dir) return "";
+    std::vector<String> imgs;
+    File f;
+    while ((f = dir.openNextFile())) {
+        String n = f.name();
+        if (!f.isDirectory()) {
+            String low = n;
+            low.toLowerCase();
+            int sl = low.lastIndexOf('/');
+            String base = (sl >= 0) ? low.substring(sl + 1) : low;
+            if (base.startsWith("poweroff_") && (base.endsWith(".jpg") || base.endsWith(".jpeg") || base.endsWith(".png"))) {
+                if (!n.startsWith("/")) n = "/pic/" + n;
+                imgs.push_back(n);
+            }
+        }
+        f.close();
+        if (imgs.size() >= 20) break;
+    }
+    dir.close();
+    if (imgs.empty()) return v2_find_default_sleep_image();
+    std::sort(imgs.begin(), imgs.end());
+    int idx = g_v2.poweroff_img_idx % (int)imgs.size();
+    String pick = imgs[idx];
+    g_v2.poweroff_img_idx = (idx + 1) % (int)imgs.size();
+    v2_settings_save();
+    Serial.printf("[关机壁纸] 轮播第 %d/%d 张: %s\n", idx + 1, (int)imgs.size(), pick.c_str());
     return pick;
 }
 
