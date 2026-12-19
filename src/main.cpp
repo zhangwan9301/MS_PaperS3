@@ -2695,10 +2695,18 @@ static void turn_page(int delta) {
     g_last_auto_turn_ms = millis();
     g_pending_sync = true; // 记为本地新进度，退出/休眠时统一短连推云端（翻页过程 0 联网）
 
-    bool do_full = (g_v2.refresh_mode == 2) ||
+    bool do_full = (g_v2.refresh_mode == 3) ||
                    ((g_v2.full_refresh_every > 0) && (g_fast_count % g_v2.full_refresh_every == 0));
-    // v2.7: 支持设置页自由切换 3 档刷新质量（0=极速epd_fast, 1=清晰epd_text, 2=无残影epd_quality）
-    epd_mode_t base_mode = (g_v2.refresh_mode == 0) ? epd_mode_t::epd_fast : epd_mode_t::epd_text;
+    // v2.10 梦大同款 0 闪屏秒翻页策略：
+    // 0=无闪(epd_fastest + 每8页中缝epd_fast微清防中部残影), 1=快刷(epd_fast), 2=清晰(epd_text), 3=印刷(epd_quality)
+    if (!do_full && g_v2.refresh_mode == 0 && !g_v2.dark_mode && (g_fast_count % 8 == 0)) {
+        M5.Display.setEpdMode(epd_mode_t::epd_fast);
+        M5.Display.fillRect(0, 476, SCREEN_W, 8, TFT_WHITE);
+        M5.Display.waitDisplay();
+    }
+    epd_mode_t base_mode = (g_v2.refresh_mode == 0) ? epd_mode_t::epd_fastest
+                         : (g_v2.refresh_mode == 1) ? epd_mode_t::epd_fast
+                         : epd_mode_t::epd_text;
     epd_mode_t mode = do_full ? epd_mode_t::epd_quality : base_mode;
 
     unsigned long t0 = millis();
@@ -2763,8 +2771,8 @@ static void render_settings() {
     canvas.drawFastHLine(42, y + 60, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
     drawUI("刷新质量", 42, y + 74);
-    static const char* RM_OPTS[3] = { "极速", "清晰", "无残影" };
-    draw_seg_pills_v2(204, y + 70, RM_OPTS, 3, constrain(g_v2.refresh_mode, 0, 2), 96, 8);
+    static const char* RM_OPTS[4] = { "无闪", "快刷", "清晰", "印刷" };
+    draw_seg_pills_v2(204, y + 70, RM_OPTS, 4, constrain(g_v2.refresh_mode, 0, 3), 70, 8);
     canvas.drawFastHLine(42, y + 120, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
     drawUI("行下浅色虚线", 42, y + 134);
@@ -2835,7 +2843,7 @@ static void handle_settings_touch(int x, int y) {
         g_v2.margin_mode = constrain((x - 204) / 78, 0, 3);
         changed = true; need_repaginate = true;
     } else if (y >= 166 && y < 226 && x >= 196) {
-        g_v2.refresh_mode = constrain((x - 204) / 104, 0, 2);
+        g_v2.refresh_mode = constrain((x - 204) / 78, 0, 3);
         changed = true;
     } else if (y >= 226 && y < 286) {
         g_v2.show_underline = !g_v2.show_underline;

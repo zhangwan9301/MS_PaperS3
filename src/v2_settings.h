@@ -12,7 +12,7 @@ struct SettingsV2 {
     int  margin_mode = 1;            // v2.3: 左右边距 (0=极窄12px, 1=窄20px, 2=中30px, 3=宽42px)
     bool show_underline = true;      // v2.2: 每行文字下方浅色虚线（书格辅助线）
     int  font_size_px = 34;          // v2.7: 统一正文字号 (26 / 30 / 34 / 38 / 44)，与字体解耦
-    int  refresh_mode = 1;           // v2.7: 翻页清晰度 (0=极速epd_fast, 1=清晰epd_text, 2=无残影epd_quality)
+    int  refresh_mode = 0;           // v2.10: 刷新质量 (0=无闪epd_fastest梦大同款, 1=快刷epd_fast, 2=清晰epd_text, 3=印刷epd_quality)
     int  poweroff_img_idx = 0;       // v2.9: 关机轮播壁纸索引（持久化到 SD，每次关机自动切下一张）
 };
 

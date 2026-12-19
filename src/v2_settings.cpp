@@ -38,8 +38,8 @@ void v2_settings_load() {
             g_v2.font_size_px != 38 && g_v2.font_size_px != 44) {
             g_v2.font_size_px = 34;
         }
-        g_v2.refresh_mode = doc["refresh_mode"] | 1;
-        if (g_v2.refresh_mode < 0 || g_v2.refresh_mode > 2) g_v2.refresh_mode = 1;
+        g_v2.refresh_mode = doc["refresh_mode"] | 0;
+        if (g_v2.refresh_mode < 0 || g_v2.refresh_mode > 3) g_v2.refresh_mode = 0;
         g_v2.poweroff_img_idx = doc["poweroff_img_idx"] | 0;
         if (g_v2.poweroff_img_idx < 0) g_v2.poweroff_img_idx = 0;
     }
