@@ -1,8 +1,9 @@
 #include "sync/progress_sync.h"
 
 #include <ArduinoJson.h>
-#include <HTTPClient.h>
 #include <WiFi.h>
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
 
 #include "SD/SDWrapper.h"
 #include "device/wifi_hotspot_manager.h"
@@ -13,6 +14,80 @@ static constexpr const char *SYNC_CONFIG_PATH = "/sync_config.json";
 
 ProgressSyncConfig ProgressSync::s_cfg;
 bool ProgressSync::s_cfg_loaded = false;
+
+static int postJson(const std::string &url,
+                    const std::string &api_token,
+                    const std::string &payload,
+                    uint32_t timeout_ms,
+                    std::string &response_body)
+{
+    response_body.clear();
+
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.method = HTTP_METHOD_POST;
+    cfg.timeout_ms = (int)timeout_ms;
+    cfg.buffer_size = 2048;
+    cfg.buffer_size_tx = 1024;
+    if (url.rfind("https://", 0) == 0)
+    {
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    }
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client)
+    {
+        return -1;
+    }
+
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    if (!api_token.empty())
+    {
+        esp_http_client_set_header(client, "X-API-Token", api_token.c_str());
+    }
+
+    esp_err_t err = esp_http_client_open(client, (int)payload.size());
+    if (err != ESP_OK)
+    {
+        esp_http_client_cleanup(client);
+        return -2;
+    }
+
+    if (!payload.empty())
+    {
+        int written = esp_http_client_write(client, payload.c_str(), (int)payload.size());
+        if (written < 0)
+        {
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            return -3;
+        }
+    }
+
+    if (esp_http_client_fetch_headers(client) < 0)
+    {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return -4;
+    }
+
+    int status_code = esp_http_client_get_status_code(client);
+    char buf[512];
+    int n = 0;
+    while ((n = esp_http_client_read(client, buf, sizeof(buf) - 1)) > 0)
+    {
+        buf[n] = '\0';
+        response_body.append(buf, (size_t)n);
+        if (response_body.size() >= 4096)
+        {
+            break;
+        }
+    }
+
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return status_code;
+}
 
 bool ProgressSync::loadConfig(bool force_reload)
 {
@@ -56,7 +131,6 @@ bool ProgressSync::loadConfig(bool force_reload)
     s_cfg.auto_push_on_sleep = doc["auto_push_on_sleep"] | true;
     s_cfg.timeout_ms = doc["timeout_ms"] | 4000;
 
-    // 去掉 server_url 末尾多余的斜杠
     while (!s_cfg.server_url.empty() && s_cfg.server_url.back() == '/')
     {
         s_cfg.server_url.pop_back();
@@ -90,7 +164,6 @@ bool ProgressSync::isSyncableBook(const BookHandle *book)
         return false;
     }
     const std::string &path = book->filePath();
-    // 跳过内置示例书（/spiffs/），仅同步用户 SD 卡书籍
     if (path.rfind("/spiffs/", 0) == 0)
     {
         return false;
@@ -139,23 +212,6 @@ bool ProgressSync::pullAndApply(BookHandle *book)
         return false;
     }
 
-    g_wifi_http_active = true;
-    HTTPClient http;
-    String url = String(s_cfg.server_url.c_str()) + "/api/v1/sync/pull";
-    http.setTimeout(s_cfg.timeout_ms);
-    if (!http.begin(url))
-    {
-        g_wifi_http_active = false;
-        releaseWiFiIfNeeded(opened_by_sync);
-        return false;
-    }
-
-    http.addHeader("Content-Type", "application/json");
-    if (!s_cfg.api_token.empty())
-    {
-        http.addHeader("X-API-Token", s_cfg.api_token.c_str());
-    }
-
     JsonDocument req;
     req["device_id"] = s_cfg.device_id;
     req["book_name"] = book->getBookName();
@@ -163,15 +219,22 @@ bool ProgressSync::pullAndApply(BookHandle *book)
     req["byte_offset"] = (uint64_t)book->position();
     req["digest"] = book->getCurrentDigest();
 
-    String payload;
+    std::string payload;
     serializeJson(req, payload);
 
-    int code = http.POST(payload);
-    bool applied = false;
+    std::string body;
+    g_wifi_http_active = true;
+    int code = postJson(s_cfg.server_url + "/api/v1/sync/pull",
+                        s_cfg.api_token,
+                        payload,
+                        s_cfg.timeout_ms,
+                        body);
+    g_wifi_http_active = false;
+    releaseWiFiIfNeeded(opened_by_sync);
 
+    bool applied = false;
     if (code == 200)
     {
-        String body = http.getString();
         JsonDocument resp;
         if (deserializeJson(resp, body) == DeserializationError::Ok)
         {
@@ -208,9 +271,6 @@ bool ProgressSync::pullAndApply(BookHandle *book)
         Serial.printf("[SYNC] Pull HTTP error: %d\n", code);
     }
 
-    http.end();
-    g_wifi_http_active = false;
-    releaseWiFiIfNeeded(opened_by_sync);
     return applied;
 }
 
@@ -228,23 +288,6 @@ bool ProgressSync::pushProgress(BookHandle *book, uint32_t reading_seconds)
         return false;
     }
 
-    g_wifi_http_active = true;
-    HTTPClient http;
-    String url = String(s_cfg.server_url.c_str()) + "/api/v1/sync/push";
-    http.setTimeout(s_cfg.timeout_ms);
-    if (!http.begin(url))
-    {
-        g_wifi_http_active = false;
-        releaseWiFiIfNeeded(opened_by_sync);
-        return false;
-    }
-
-    http.addHeader("Content-Type", "application/json");
-    if (!s_cfg.api_token.empty())
-    {
-        http.addHeader("X-API-Token", s_cfg.api_token.c_str());
-    }
-
     JsonDocument req;
     req["device_id"] = s_cfg.device_id;
     req["book_name"] = book->getBookName();
@@ -253,19 +296,22 @@ bool ProgressSync::pushProgress(BookHandle *book, uint32_t reading_seconds)
     req["digest"] = book->getCurrentDigest();
     req["reading_seconds"] = reading_seconds;
 
-    String payload;
+    std::string payload;
     serializeJson(req, payload);
 
-    int code = http.POST(payload);
-    bool ok = (code == 200);
+    std::string body;
+    g_wifi_http_active = true;
+    int code = postJson(s_cfg.server_url + "/api/v1/sync/push",
+                        s_cfg.api_token,
+                        payload,
+                        s_cfg.timeout_ms,
+                        body);
+    g_wifi_http_active = false;
+    releaseWiFiIfNeeded(opened_by_sync);
+
     Serial.printf("[SYNC] Push result: HTTP %d, book=%s, offset=%u\n",
                   code,
                   book->getBookName().c_str(),
                   (unsigned)book->position());
-
-    http.end();
-    g_wifi_http_active = false;
-    releaseWiFiIfNeeded(opened_by_sync);
-    return ok;
+    return code == 200;
 }
-
