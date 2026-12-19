@@ -233,6 +233,72 @@ static int drawTextToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
     return cx;
 }
 
+// 支持满行两端对齐（Justify）的批量字形绘制：将剩余像素均匀分布到字符间隙，让左右边缘像纸质书一样笔直
+static int drawTextJustifiedToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
+                                     int x, int y, int target_w, bool justify,
+                                     uint8_t fg_g, uint8_t bg_g, bool bold) {
+    if (!justify || !font.loaded()) {
+        return drawTextToCanvas(dst, font, utf8, x, y, 1, fg_g, bg_g, bold);
+    }
+    std::vector<uint16_t> cps;
+    const uint8_t* p = (const uint8_t*)utf8.c_str();
+    while (*p) {
+        uint32_t cp = EdcFont::nextCodepoint(p);
+        if (cp == 0) break;
+        cps.push_back((uint16_t)cp);
+    }
+    if (cps.size() < 4) return drawTextToCanvas(dst, font, utf8, x, y, 1, fg_g, bg_g, bold);
+    int raw_w = font.textWidth(utf8);
+    int extra = target_w - raw_w;
+    if (extra < 2 || extra > 48) return drawTextToCanvas(dst, font, utf8, x, y, 1, fg_g, bg_g, bold);
+
+    uint16_t lut[16];
+    for (int i = 0; i < 15; i++) {
+        int out = ((int)bg_g * i + (int)fg_g * (15 - i)) / 15;
+        lut[i] = gray565((uint8_t)out);
+    }
+
+    int gaps = (int)cps.size() - 1;
+    int cx_acc = 0;
+    int passes = bold ? 2 : 1;
+    std::vector<uint8_t> pix;
+    int cx = x;
+
+    dst.startWrite();
+    for (size_t i = 0; i < cps.size(); i++) {
+        int idx = font.findGlyph(cps[i]);
+        if (idx < 0) { cx += font.fontHeight() / 2; continue; }
+        int w, h, xo, yo, adv;
+        if (!font.decodeGlyph(idx, pix, w, h, xo, yo, adv)) {
+            cx += (adv > 0 ? adv : font.fontHeight() / 2);
+            continue;
+        }
+        for (int pass = 0; pass < passes; pass++) {
+            int bx = cx + xo + pass;
+            int by = y + yo;
+            for (int row = 0; row < h; row++) {
+                int py = by + row;
+                if ((unsigned)py >= (unsigned)SCREEN_H) continue;
+                const uint8_t* rp = pix.data() + row * w;
+                for (int col = 0; col < w; col++) {
+                    uint8_t g = rp[col];
+                    if (g >= 15) continue;
+                    int px = bx + col;
+                    if ((unsigned)px < (unsigned)SCREEN_W) dst.writePixel(px, py, lut[g]);
+                }
+            }
+        }
+        cx += (adv > 0 ? adv : w);
+        if ((int)i < gaps) {
+            int next_acc = (extra * (int)(i + 1)) / gaps;
+            cx += (next_acc - cx_acc);
+            cx_acc = next_acc;
+        }
+    }
+    dst.endWrite();
+    return cx;
+}
+
 static int drawTextFontScaled(EdcFont& font, const String& utf8, int x, int y, int scale) {
     return drawTextToCanvas(canvas, font, utf8, x, y, scale, 0, 255, false);
 }
@@ -869,23 +935,23 @@ static String resolve_img(const String& ref) {
 
 // ---------- 版式参数（v0.2.9：行距/段距/首行缩进可调，存 config.json） ----------
 // 中文排版规范：版心左右等宽居中；段首缩进两个中文字符；段间距 > 行间距
-#define BODY_MARGIN 30                            // 版心左右边距（等宽居中）
+#define BODY_MARGIN 32                            // 黄金左右留白 32px（视觉舒展）
 static int page_max_w()     { return SCREEN_W - 2 * BODY_MARGIN; }
-static int ui_line_h()      { return (g_ui_font.loaded() ? g_ui_font.fontHeight() : 22) + 10; }
+static int ui_line_h()      { return (g_ui_font.loaded() ? g_ui_font.fontHeight() : 22) + 12; }
 
-// 行距档位：0=紧凑(+6) 1=标准(+10) 2=宽松(+16)，存 config.json "line_spacing"
+// 行距档位：0=紧凑(+12) 1=标准(+18，约1.5x黄金行距) 2=宽松(+26)
 static int read_line_h() {
-    int base = (g_read_font.loaded() ? g_read_font.fontHeight() : 22);
-    int gap = (g_line_spacing == 0) ? 6 : (g_line_spacing == 2) ? 16 : 10;
+    int base = (g_read_font.loaded() ? g_read_font.fontHeight() : 28);
+    int gap = (g_line_spacing == 0) ? 12 : (g_line_spacing == 2) ? 26 : 18;
     return base + gap;
 }
 
-static int page_area_h()    { return SCREEN_H - 80 - 40; } // 版心像素高（标题 80 + 页脚 40）
+static int page_area_h()    { return SCREEN_H - 76 - 82; } // 版心高：顶76 + 底82，绝不与底栏页码/时间撞车
 
-// 段间距档位：0=无 1=行距/4 2=行距/2，存 config.json "para_gap"
+// 段间距档位：0=无 1=标准(0.45x行距) 2=宽松(0.75x行距)
 static int para_gap() {
     if (g_para_gap_mode == 0) return 0;
-    return read_line_h() / ((g_para_gap_mode == 2) ? 2 : 4);
+    return (read_line_h() * ((g_para_gap_mode == 2) ? 75 : 45)) / 100;
 }
 
 // 首行缩进档位：0=无 1=1字符 2=2字符，存 config.json "para_indent"
@@ -902,17 +968,38 @@ static bool is_para_start(const String& text, int idx) {
 static int page_max_img_h() { return page_area_h() - 120; } // 标题/页脚/上下留白后的图片最大高
 
 // 计算从 idx 开始的一行（按版心像素宽度折行）的结束 offset；分页与渲染共用，保证页与页衔接一致
+// 中文行首禁则标点判定（避免句号、逗号、感叹号等孤零零掉到行首）
+static bool is_kinsoku_no_start(uint32_t cp) {
+    switch (cp) {
+        case 0xFF0C: case 0x3002: case 0xFF01: case 0xFF1F:
+        case 0xFF1B: case 0xFF1A: case 0x3001: case 0x201D:
+        case 0x2019: case 0xFF09: case 0x300B: case 0x300D:
+        case 0x300F: case 0x2026: case ',': case '.': case '!': case '?': case ';': case ':': case ')':
+            return true;
+        default: return false;
+    }
+}
+
 // font：测宽用字体（正文=g_read_font，UI=g_ui_font）；wscale：宽度倍率（h1 放大 2 倍时传 2.0）
 static int next_line_end(EdcFont& font, const String& text, int idx, int max_w, float wscale = 1.0f) {
     int tlen = text.length();
-    int end = idx, w = 0;
+    int end = idx, prev_end = idx, w = 0;
     while (end < tlen) {
         uint8_t c = (uint8_t)text[end];
         if (c == '\n') { end++; break; }
         int step = (c < 0x80) ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+        if (end + step > tlen) step = tlen - end;
         String ch = text.substring(end, end + step);
         int cw = font.loaded() ? (int)(font.textWidth(ch) * wscale) : (int)((c < 0x80 ? 8 : 16) * wscale);
-        if (w + cw > max_w && end > idx) break;
+        if (w + cw > max_w && end > idx) {
+            const uint8_t* np = (const uint8_t*)(text.c_str() + end);
+            uint32_t next_cp = EdcFont::nextCodepoint(np);
+            if (is_kinsoku_no_start(next_cp) && prev_end > idx + 3) {
+                end = prev_end;
+            }
+            break;
+        }
+        prev_end = end;
         w += cw; end += step;
     }
     return (end == idx) ? idx + 1 : end; // 防死循环
@@ -1445,8 +1532,8 @@ static bool ensure_wifi_short_connect(bool& opened_by_sync) {
     opened_by_sync = false;
     if (WiFi.status() == WL_CONNECTED) return true;
     if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) return false;
-    Serial.println("[同步] 短连 WiFi（限时 4s）...");
-    if (WR.connectWiFiMulti(4000)) {
+    Serial.println("[同步] 短连 WiFi（限时 7s）...");
+    if (WR.connectWiFiMulti(7000)) {
         g_offline_mode = false;
         opened_by_sync = true;
         v2_rtc_sync_from_ntp();
@@ -1487,9 +1574,10 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
         if (cloud_ch_idx > g_ch_idx) cloud_ahead = true;
         else if (cloud_ch_idx < g_ch_idx) local_ahead = true;
         else {
-            // 同章比较字偏移（容忍 180 字节小差异防抖）
-            if (cp.chapterOffset > local_off + 180) cloud_ahead = true;
-            else if (local_off > cp.chapterOffset + 180) local_ahead = true;
+            // 同章优先结合摘要与字偏移判断页码（个人导入 TXT 的 chapterOffset 可能为 0，summary 仍精准）
+            int cloud_p = find_page_for_chapter_offset(cp.chapterOffset, cp.summary);
+            if (cloud_p > g_page || cp.chapterOffset > local_off + 180) cloud_ahead = true;
+            else if (g_page > cloud_p || local_off > cp.chapterOffset + 180) local_ahead = true;
         }
     } else if (is_push) {
         local_ahead = true;
@@ -1845,6 +1933,9 @@ static bool try_restore_reading() {
     c = constrain(c, 0, (int)g_chapters.size() - 1);
     Serial.printf("[睡眠] 恢复《%s》ch=%d page=%d\n", g_cur_book.title.c_str(), c, p);
     open_chapter(c, p);
+    if (g_screen == SCR_READING) {
+        sync_with_cloud(false, true); // 开机恢复阅读后立刻静默核对一次云端进度
+    }
     return g_screen == SCR_READING;
 }
 
@@ -2035,7 +2126,14 @@ static bool render_page_into(M5Canvas& dst, int page_idx, bool allow_net_img, bo
                 int need = blh + ((para && y > 74) ? pg_gap : 0);
                 if (y + need > H && y > 74) break;
                 if (para && y > 74) y += pg_gap;
-                drawReadStyleTo(dst, line, BODY_MARGIN + indent, y, st, dark);
+                // 判断是否为段落末行（遇到换行符或块尾则不拉伸对齐，满行则启用两端对齐）
+                bool is_para_end = (end >= (int)b.text.length()) || (end > 0 && b.text[end - 1] == '\n');
+                if (st == 0 && !is_para_end) {
+                    drawTextJustifiedToCanvas(dst, g_read_font, line, BODY_MARGIN + indent, y,
+                                              max_w - indent, true, dark ? 255 : 0, dark ? 0 : 255, false);
+                } else {
+                    drawReadStyleTo(dst, line, BODY_MARGIN + indent, y, st, dark);
+                }
                 y += blh;
             }
             cur.off = end;
@@ -2175,8 +2273,9 @@ static void turn_page(int delta) {
     g_last_auto_turn_ms = millis();
     g_pending_sync = true; // 记为本地新进度，退出/休眠时统一短连推云端（翻页过程 0 联网）
 
-    bool do_full = (g_fast_count % max(5, g_v2.full_refresh_every) == 0);
-    epd_mode_t mode = do_full ? epd_mode_t::epd_quality : epd_mode_t::epd_fastest;
+    bool do_full = (g_fast_count % max(4, g_v2.full_refresh_every) == 0);
+    // 用 epd_fast 替代 epd_fastest：既快(~300ms)又能把上一页抗锯齿字彻底擦干净，消除残影
+    epd_mode_t mode = do_full ? epd_mode_t::epd_quality : epd_mode_t::epd_fast;
 
     unsigned long t0 = millis();
     // 命中 PSRAM 预渲染缓存：直接 0ms 推屏！
@@ -2236,8 +2335,8 @@ static void render_settings() {
     draw_v2_switch(canvas, SCREEN_W - 102, y + 22, g_v2.dark_mode);
     canvas.drawFastHLine(44, y + 72, SCREEN_W - 88, COL_V2_LIGHT_GRAY);
     drawUI("全刷间隔", 44, y + 94);
-    static const char* FR_OPTS[4] = { "5", "10", "15", "20" };
-    int fr_idx = (g_v2.full_refresh_every == 5) ? 0 : (g_v2.full_refresh_every == 15) ? 2 : (g_v2.full_refresh_every == 20) ? 3 : 1;
+    static const char* FR_OPTS[4] = { "4", "6", "10", "15" };
+    int fr_idx = (g_v2.full_refresh_every == 4) ? 0 : (g_v2.full_refresh_every == 10) ? 2 : (g_v2.full_refresh_every == 15) ? 3 : 1;
     draw_seg_pills_v2(200, y + 90, FR_OPTS, 4, fr_idx, 70, 8);
 
     // 分组 2：交互与握持（功能 5、6、7）
@@ -2292,7 +2391,7 @@ static void handle_settings_touch(int x, int y) {
         changed = true;
     } else if (y >= 198 && y <= 274 && x >= 190) {
         int idx = constrain((x - 200) / 78, 0, 3);
-        const int vals[4] = { 5, 10, 15, 20 };
+        const int vals[4] = { 4, 6, 10, 15 };
         g_v2.full_refresh_every = vals[idx];
         changed = true;
     }
@@ -2727,28 +2826,25 @@ static void handle_reading_touch(const TouchPoint& pt) {
         return;
     }
 
-    // 4. 非对称单手翻页热区 + 中间区域（单击呼出菜单 / 双击立刻休眠！）
-    int left_end  = g_v2.left_hand_mode ? (SCREEN_W * 55 / 100) : (SCREEN_W * 25 / 100);
-    int right_beg = g_v2.left_hand_mode ? (SCREEN_W * 75 / 100) : (SCREEN_W * 45 / 100);
-
-    bool in_center = (x >= left_end && x <= right_beg && y >= 180 && y <= SCREEN_H - 180);
+    // 4. 真正的屏幕正中央菜单热区 (x∈[150,390], y∈[160,780]) + 左右手翻页
+    bool in_center = (x >= 150 && x <= 390 && y >= 160 && y <= SCREEN_H - 180);
     if (in_center) {
         unsigned long now = millis();
-        if (g_center_tap_pending && (now - g_center_tap_ms) <= 420) {
+        if (g_center_tap_pending && (now - g_center_tap_ms) <= 280) {
             // 双击中间 → 立刻进入休眠！
             g_center_tap_pending = false;
             Serial.println("[触摸] 双击中间，立刻进入休眠");
             enter_sleep();
             return;
         }
-        // 记录第一击，420ms 内无第二击则在 loop() 中呼出菜单
+        // 记录第一击，280ms 内无第二击则在 loop() 中立刻呼出菜单
         g_center_tap_pending = true;
         g_center_tap_ms = now;
         return;
     }
 
     g_center_tap_pending = false;
-    bool go_next = g_v2.left_hand_mode ? (x < left_end) : (x >= right_beg || y > SCREEN_H - 180);
+    bool go_next = g_v2.left_hand_mode ? (x < 150 || y > SCREEN_H - 180) : (x > 390 || y > SCREEN_H - 180);
     turn_page(go_next ? 1 : -1);
 }
 
@@ -2885,9 +2981,7 @@ void setup() {
     M5.Display.setRotation(0); // 竖屏 540x960（rotation=2 倒置 180°，0 为正立阅读方向）
     M5.Display.setEpdMode(epd_mode_t::epd_quality);
     // 关键：EPD 必须先 clear + 全屏刷新一次，否则 frame buffer 是上电随机值
-    M5.Display.clear(TFT_WHITE);
-    M5.Display.display();
-    M5.Display.waitDisplay();
+    // v2.1: 去掉开机冗余全屏清白刷屏，避免开机狂闪
     canvas.setColorDepth(16);
     canvas.setPsram(true);
     canvas.createSprite(SCREEN_W, SCREEN_H);
@@ -2946,7 +3040,14 @@ void setup() {
         } else {
             Serial.println("[font] UI 字体加载失败（菜单将缺中文）");
         }
-        g_read_font_path = WR.cfg_font.length() ? WR.cfg_font : String(UI_FONT_PATH);
+        // 若未自定义正文字体，优先加载精致的 36px 霞鹜文楷，找不到回退大号文楷
+        if (WR.cfg_font.length()) {
+            g_read_font_path = WR.cfg_font;
+        } else if (SD.exists("/font/霞鹜文楷36.bin")) {
+            g_read_font_path = "/font/霞鹜文楷36.bin";
+        } else {
+            g_read_font_path = UI_FONT_PATH;
+        }
         if (!g_read_font.load(g_read_font_path.c_str()) ||
             g_read_font.fontHeight() < 8 || g_read_font.fontHeight() > 200) {
             Serial.println("[font] 正文字体加载失败/异常，回滚文楷");
@@ -2955,7 +3056,7 @@ void setup() {
         }
         Serial.printf("[font] 正文 %s 字高=%d\n", g_read_font_path.c_str(), g_read_font.fontHeight());
     }
-    show_splash(); // 唯一一次首屏：图标+标题（字体已就绪）
+    // v2.1: 开机静默初始化，不反复刷 splash_status 导致狂闪；初始化完直接 1 次优雅入屏
 
     // ---- WiFi 配置检查：只判 WiFi 是否配置（未登录走后面的扫码流程，不该回配网） ----
     bool have_cfg = WR.wifi_ssid.length() > 0;
@@ -2974,7 +3075,7 @@ void setup() {
         Serial.printf("[cfg] 已加载保存的配置 ssid=%s\n", WR.wifi_ssid.c_str());
     }
 
-    splash_status("正在连接 WiFi...");
+    // 静默连接 WiFi（不额外刷屏）
     // v0.3.0：多账号扫描连接（扫到哪个已存 AP 连哪个）
     if (!WR.connectWiFiMulti()) {
         Serial.println("[错误] 所有已存 WiFi 都连不上");
@@ -3070,8 +3171,8 @@ void loop() {
         }
     }
 
-    // 处理“单击中间呼出菜单”延迟确认（420ms 内无第二击则呼出菜单，否则已触发双击休眠）
-    if (g_center_tap_pending && g_screen == SCR_READING && (millis() - g_center_tap_ms > 420)) {
+    // 处理“单击中间呼出菜单”延迟确认（280ms 内无第二击则立刻呼出菜单，否则已触发双击休眠）
+    if (g_center_tap_pending && g_screen == SCR_READING && (millis() - g_center_tap_ms > 280)) {
         g_center_tap_pending = false;
         g_reader_menu_open = true;
         render_page(epd_mode_t::epd_fast, true);

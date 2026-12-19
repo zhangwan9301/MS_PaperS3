@@ -3,7 +3,7 @@
 
 struct SettingsV2 {
     bool dark_mode = false;          // 功能3: 深色模式（黑底白字）
-    int  full_refresh_every = 10;    // 功能4: 全刷间隔 (5 / 10 / 15 / 20)
+    int  full_refresh_every = 6;     // 功能4: 全刷间隔 (4 / 6 / 10 / 15)
     bool left_hand_mode = false;     // 功能5: 左手翻页模式（false=右手, true=左手）
     int  auto_turn_sec = 0;          // 功能6: 自动翻页间隔秒数 (0=关 / 6 / 10 / 15)
     bool auto_rotate_180 = true;     // 功能7: 180° 倒握自动旋转
@@ -28,3 +28,4 @@ int v2_check_imu_rotation(int current_rot);
 
 // 从 SD /pic/ 目录找一张自定义锁屏壁纸（jpg/png），找不到返回空串
 String v2_find_custom_lock_image();
+

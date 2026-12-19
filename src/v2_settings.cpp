@@ -15,10 +15,10 @@ void v2_settings_load() {
     JsonDocument doc;
     if (!deserializeJson(doc, f)) {
         g_v2.dark_mode = doc["dark_mode"] | false;
-        g_v2.full_refresh_every = doc["full_refresh_every"] | 10;
-        if (g_v2.full_refresh_every != 5 && g_v2.full_refresh_every != 10 &&
-            g_v2.full_refresh_every != 15 && g_v2.full_refresh_every != 20) {
-            g_v2.full_refresh_every = 10;
+        g_v2.full_refresh_every = doc["full_refresh_every"] | 6;
+        if (g_v2.full_refresh_every != 4 && g_v2.full_refresh_every != 6 &&
+            g_v2.full_refresh_every != 10 && g_v2.full_refresh_every != 15) {
+            g_v2.full_refresh_every = 6;
         }
         g_v2.left_hand_mode = doc["left_hand_mode"] | false;
         g_v2.auto_turn_sec = doc["auto_turn_sec"] | 0;
