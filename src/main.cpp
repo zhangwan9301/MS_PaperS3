@@ -182,13 +182,21 @@ static int drawTextToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
         dst.drawString(utf8, x, y);
         return x + utf8.length() * 12;
     }
-    // 预计算 16 阶墨色锐化查找表（0=纯黑实墨, 15=纯白无毛边；消除细体发虚与锯齿杂点）
+    // v2.11 梦大同款零残影秘诀：无闪模式(epd_fastest)为1-bit驱动，必须输出纯黑/纯白二值墨水，
+    // 消除中间灰阶像素，翻页时每个像素才能获得满幅擦除电压，彻底抑制上一页虚影！
+    bool binary_1bit = (g_v2.refresh_mode == 0) && (fg_g == 0 || fg_g == 255);
     static const uint8_t INK_CURVE[16] = { 0, 0, 0, 1, 2, 4, 6, 8, 10, 12, 13, 14, 15, 15, 15, 15 };
     uint16_t lut[16];
+    uint16_t solid_fg = gray565(fg_g);
+    uint8_t cutoff = binary_1bit ? 9 : 12;
     for (int i = 0; i < 16; i++) {
-        int a = INK_CURVE[i];
-        int out = ((int)bg_g * a + (int)fg_g * (15 - a)) / 15;
-        lut[i] = gray565((uint8_t)out);
+        if (binary_1bit) {
+            lut[i] = solid_fg;
+        } else {
+            int a = INK_CURVE[i];
+            int out = ((int)bg_g * a + (int)fg_g * (15 - a)) / 15;
+            lut[i] = gray565((uint8_t)out);
+        }
     }
 
     const uint8_t* p = (const uint8_t*)utf8.c_str();
@@ -217,7 +225,7 @@ static int drawTextToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
                     const uint8_t* rp = pix.data() + row * w;
                     for (int col = 0; col < w; col++) {
                         uint8_t g = rp[col];
-                        if (g >= 12) continue;
+                        if (g >= cutoff) continue;
                         int px = bx + col;
                         if ((unsigned)px < (unsigned)SCREEN_W) {
                             dst.writePixel(px, py, lut[g]);
@@ -229,7 +237,7 @@ static int drawTextToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
                     const uint8_t* rp = pix.data() + row * w;
                     for (int col = 0; col < w; col++) {
                         uint8_t g = rp[col];
-                        if (g >= 12) continue;
+                        if (g >= cutoff) continue;
                         dst.writeFillRect(bx + col * scale, by + row * scale, scale, scale, lut[g]);
                     }
                 }
@@ -260,12 +268,19 @@ static int drawTextJustifiedToCanvas(M5Canvas& dst, EdcFont& font, const String&
     int extra = target_w - raw_w;
     if (extra < 2 || extra > 48) return drawTextToCanvas(dst, font, utf8, x, y, 1, fg_g, bg_g, bold);
 
+    bool binary_1bit = (g_v2.refresh_mode == 0) && (fg_g == 0 || fg_g == 255);
     static const uint8_t INK_CURVE[16] = { 0, 0, 0, 1, 2, 4, 6, 8, 10, 12, 13, 14, 15, 15, 15, 15 };
     uint16_t lut[16];
+    uint16_t solid_fg = gray565(fg_g);
+    uint8_t cutoff = binary_1bit ? 9 : 12;
     for (int i = 0; i < 16; i++) {
-        int a = INK_CURVE[i];
-        int out = ((int)bg_g * a + (int)fg_g * (15 - a)) / 15;
-        lut[i] = gray565((uint8_t)out);
+        if (binary_1bit) {
+            lut[i] = solid_fg;
+        } else {
+            int a = INK_CURVE[i];
+            int out = ((int)bg_g * a + (int)fg_g * (15 - a)) / 15;
+            lut[i] = gray565((uint8_t)out);
+        }
     }
 
     int gaps = (int)cps.size() - 1;
@@ -292,7 +307,7 @@ static int drawTextJustifiedToCanvas(M5Canvas& dst, EdcFont& font, const String&
                 const uint8_t* rp = pix.data() + row * w;
                 for (int col = 0; col < w; col++) {
                     uint8_t g = rp[col];
-                    if (g >= 12) continue;
+                    if (g >= cutoff) continue;
                     int px = bx + col;
                     if ((unsigned)px < (unsigned)SCREEN_W) dst.writePixel(px, py, lut[g]);
                 }
@@ -2943,7 +2958,7 @@ static bool g_layout_dirty = false; // 有未保存的改动
 #define FONT_PAGE_KEY "/weread/cache/fontpage.key"
 
 static String fontpage_key() {
-    String k = "v4|" + g_read_font_path + "|" + String(g_v2.font_size_px) + "|" + String(g_line_spacing) + "|" + String(g_para_gap_mode) + "|" + String(g_para_indent) + "|";
+    String k = "v5|" + g_read_font_path + "|" + String(g_v2.font_size_px) + "|" + String(g_line_spacing) + "|" + String(g_para_gap_mode) + "|" + String(g_para_indent) + "|";
     for (auto& f : g_fonts) { k += f; k += ';'; }
     return k;
 }
@@ -3002,20 +3017,21 @@ static void render_fonts() {
     for (int i = 0; i < 5; i++) if (UNIFIED_FONT_SIZES[i] == g_v2.font_size_px) sz_idx = i;
     draw_seg_pills_v2(174, FONT_SIZE_ROW_Y0, SZ_LABELS, 5, sz_idx, 62, 7);
 
-    // ---- 版式三行（行距/段距/首行缩进）：黑色胶囊样式 ----
+    // ---- 版式三行（行距/段距/首行缩进）：带清晰中文标签的胶囊按钮 ----
     int y = LAYOUT_ROW_Y0;
-    auto layout_row = [&](const char* label, int val) {
-        drawUI(label, 24, y + 4);
-        int cx = SCREEN_W - 24 - 3 * 100 - 2 * 8;
-        for (int i = 0; i < 3; i++) {
-            draw_capsule(cx, y, 100, i == val);
-            cx += 100 + 8;
-        }
-        y += LAYOUT_ROW_H;
-    };
-    layout_row("行间距", g_line_spacing);
-    layout_row("段间距", g_para_gap_mode);
-    layout_row("首行缩进", g_para_indent);
+    static const char* LS_OPTS[3] = { "紧凑", "标准", "宽松" };
+    static const char* PG_OPTS[3] = { "无", "标准", "宽松" };
+    static const char* PI_OPTS[3] = { "无", "1字", "2字" };
+    int cx = SCREEN_W - 24 - 3 * 100 - 2 * 8;
+    drawUI("行间距", 24, y + 4);
+    draw_seg_pills_v2(cx, y, LS_OPTS, 3, constrain(g_line_spacing, 0, 2), 100, 8);
+    y += LAYOUT_ROW_H;
+    drawUI("段间距", 24, y + 4);
+    draw_seg_pills_v2(cx, y, PG_OPTS, 3, constrain(g_para_gap_mode, 0, 2), 100, 8);
+    y += LAYOUT_ROW_H;
+    drawUI("首行缩进", 24, y + 4);
+    draw_seg_pills_v2(cx, y, PI_OPTS, 3, constrain(g_para_indent, 0, 2), 100, 8);
+    y += LAYOUT_ROW_H;
 
     // 分隔线
     canvas.drawFastHLine(24, y + 4, SCREEN_W - 48, COL_V2_BLACK);
@@ -3392,33 +3408,32 @@ static void handle_reading_touch(const TouchPoint& pt) {
         return;
     }
 
-    // 3. 顶部栏点击：左半进目录
-    if (y < 64 && x < 260) {
+    // 3. 顶部最左上角章节标题点击：进目录 (y < 52 && x < 180)
+    if (y < 52 && x < 180) {
         g_center_tap_pending = false;
         show_toc();
         return;
     }
 
-    // 4. 真正的屏幕正中央菜单热区 (x∈[150,390], y∈[160,780]) + 左右手翻页
-    bool in_center = (x >= 150 && x <= 390 && y >= 160 && y <= SCREEN_H - 180);
+    // 4. 精准正中央菜单/双击休眠热区 (x∈[160,380], y∈[300,660])：不抢占上下半屏翻页！
+    bool in_center = (x >= 160 && x <= 380 && y >= 300 && y <= 660);
     if (in_center) {
         unsigned long now = millis();
         if (g_center_tap_pending && (now - g_center_tap_ms) <= 280) {
-            // 双击中间 → 立刻进入休眠！
             g_center_tap_pending = false;
             Serial.println("[触摸] 双击中间，立刻进入休眠");
             enter_sleep();
             return;
         }
-        // 记录第一击，280ms 内无第二击则在 loop() 中立刻呼出菜单
         g_center_tap_pending = true;
         g_center_tap_ms = now;
         return;
     }
 
+    // 5. 直觉化翻页热区：上三分之一(y<300)或左侧(右手模式) = 上一页；下三分之一(y>660)或右侧 = 下一页
     g_center_tap_pending = false;
-    bool go_next = g_v2.left_hand_mode ? (x < 150 || y > SCREEN_H - 180) : (x > 390 || y > SCREEN_H - 180);
-    turn_page(go_next ? 1 : -1);
+    bool go_prev = (y < 300) || (g_v2.left_hand_mode ? (x > 380 && y <= 660) : (x < 160 && y <= 660));
+    turn_page(go_prev ? -1 : 1);
 }
 
 static void handle_font_touch(int x, int y) {
