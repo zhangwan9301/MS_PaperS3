@@ -85,7 +85,19 @@ jobs:
                       print(f"[PATCH] Patched tinyusb into {cmake}")
 
       - name: Build PaperS3 firmware
-        run: pio run -e PaperS3
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! pio run -e PaperS3 2>&1 | tee build.log; then
+            echo "=== ERROR SUMMARY ==="
+            grep -E "error:|fatal error:|FAILED:|CMake Error|undefined reference" build.log | tail -n 20 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            tail -n 15 build.log | while IFS= read -r line; do
+              echo "::warning::${line}"
+            done
+            exit 1
+          fi
 
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
