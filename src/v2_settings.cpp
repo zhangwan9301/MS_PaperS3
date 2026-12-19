@@ -73,7 +73,7 @@ void v2_rtc_sync_from_ntp() {
 }
 
 String v2_get_clock_hhmm() {
-    char buf[8] = "--:--";
+    char buf[16] = "--:--";
     if (M5.Rtc.isEnabled()) {
         auto dt = M5.Rtc.getDateTime();
         if (dt.date.year >= 2024 && dt.date.year <= 2099) {
@@ -151,3 +151,4 @@ String v2_find_custom_lock_image() {
     idx++;
     return pick;
 }
+
