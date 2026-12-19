@@ -35,7 +35,7 @@ jobs:
         run: |
           set -o pipefail
           if ! pio run -e PaperS3 2>&1 | tee build.log; then
-            tail -n 8 build.log | while IFS= read -r line; do
+            grep -E "error:|fatal error:|undefined reference" build.log | head -n 8 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 1
