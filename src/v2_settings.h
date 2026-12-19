@@ -11,6 +11,8 @@ struct SettingsV2 {
     bool ble_pager_enabled = false;  // 功能9: 蓝牙翻页器开关
     int  margin_mode = 1;            // v2.3: 左右边距 (0=极窄12px, 1=窄20px, 2=中30px, 3=宽42px)
     bool show_underline = true;      // v2.2: 每行文字下方浅色虚线（书格辅助线）
+    int  font_size_px = 34;          // v2.7: 统一正文字号 (26 / 30 / 34 / 38 / 44)，与字体解耦
+    int  refresh_mode = 1;           // v2.7: 翻页清晰度 (0=极速epd_fast, 1=清晰epd_text, 2=无残影epd_quality)
 };
 
 extern SettingsV2 g_v2;

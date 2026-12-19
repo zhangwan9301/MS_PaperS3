@@ -182,10 +182,12 @@ static int drawTextToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
         dst.drawString(utf8, x, y);
         return x + utf8.length() * 12;
     }
-    // 预计算 16 阶 alpha 混合查找表（0=纯前景, 15=透明背景）
+    // 预计算 16 阶墨色锐化查找表（0=纯黑实墨, 15=纯白无毛边；消除细体发虚与锯齿杂点）
+    static const uint8_t INK_CURVE[16] = { 0, 0, 0, 1, 2, 4, 6, 8, 10, 12, 13, 14, 15, 15, 15, 15 };
     uint16_t lut[16];
-    for (int i = 0; i < 15; i++) {
-        int out = ((int)bg_g * i + (int)fg_g * (15 - i)) / 15;
+    for (int i = 0; i < 16; i++) {
+        int a = INK_CURVE[i];
+        int out = ((int)bg_g * a + (int)fg_g * (15 - a)) / 15;
         lut[i] = gray565((uint8_t)out);
     }
 
@@ -215,7 +217,7 @@ static int drawTextToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
                     const uint8_t* rp = pix.data() + row * w;
                     for (int col = 0; col < w; col++) {
                         uint8_t g = rp[col];
-                        if (g >= 15) continue;
+                        if (g >= 12) continue;
                         int px = bx + col;
                         if ((unsigned)px < (unsigned)SCREEN_W) {
                             dst.writePixel(px, py, lut[g]);
@@ -227,7 +229,7 @@ static int drawTextToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
                     const uint8_t* rp = pix.data() + row * w;
                     for (int col = 0; col < w; col++) {
                         uint8_t g = rp[col];
-                        if (g >= 15) continue;
+                        if (g >= 12) continue;
                         dst.writeFillRect(bx + col * scale, by + row * scale, scale, scale, lut[g]);
                     }
                 }
@@ -258,9 +260,11 @@ static int drawTextJustifiedToCanvas(M5Canvas& dst, EdcFont& font, const String&
     int extra = target_w - raw_w;
     if (extra < 2 || extra > 48) return drawTextToCanvas(dst, font, utf8, x, y, 1, fg_g, bg_g, bold);
 
+    static const uint8_t INK_CURVE[16] = { 0, 0, 0, 1, 2, 4, 6, 8, 10, 12, 13, 14, 15, 15, 15, 15 };
     uint16_t lut[16];
-    for (int i = 0; i < 15; i++) {
-        int out = ((int)bg_g * i + (int)fg_g * (15 - i)) / 15;
+    for (int i = 0; i < 16; i++) {
+        int a = INK_CURVE[i];
+        int out = ((int)bg_g * a + (int)fg_g * (15 - a)) / 15;
         lut[i] = gray565((uint8_t)out);
     }
 
@@ -288,7 +292,7 @@ static int drawTextJustifiedToCanvas(M5Canvas& dst, EdcFont& font, const String&
                 const uint8_t* rp = pix.data() + row * w;
                 for (int col = 0; col < w; col++) {
                     uint8_t g = rp[col];
-                    if (g >= 15) continue;
+                    if (g >= 12) continue;
                     int px = bx + col;
                     if ((unsigned)px < (unsigned)SCREEN_W) dst.writePixel(px, py, lut[g]);
                 }
@@ -475,23 +479,28 @@ static void screen_msg(const String& line1, const String& line2 = "", const Stri
     epd_flush(epd_mode_t::epd_quality);
 }
 
-// 开机首屏：微信读书图标 + 大标题 + 副标题（技术信息一律只走串口）
-static void show_splash(const String& subtitle = "") {
-    canvas.fillSprite(TFT_WHITE);
-    // 图标 160x160（居中偏上，PROGMEM 灰度位图）
-    int lx = (SCREEN_W - BOOT_LOGO_W) / 2, ly = 240;
-    for (int yy = 0; yy < BOOT_LOGO_H; yy++)
-        for (int xx = 0; xx < BOOT_LOGO_W; xx++) {
-            uint8_t v = BOOT_LOGO[yy * BOOT_LOGO_W + xx];
-            canvas.drawPixel(lx + xx, ly + yy, canvas.color565(v, v, v));
-        }
-    String t = "微信读书";
-    if (g_ui_font.loaded()) { // 字体未就绪时只显示图标（开机第一次调用就是这样）
-        drawUI(t, (SCREEN_W - textWidthUI(t)) / 2, ly + BOOT_LOGO_H + 56);
-        if (subtitle.length())
-            drawUI(subtitle, (SCREEN_W - textWidthUI(subtitle)) / 2, ly + BOOT_LOGO_H + 136);
+// 开机首屏：微信读书图标 + 底部细进度条（无闪白屏，进度条局部快刷推进）
+static void show_splash_progress(int pct, bool first_draw = false) {
+    if (first_draw) {
+        canvas.fillSprite(TFT_WHITE);
+        int lx = (SCREEN_W - BOOT_LOGO_W) / 2, ly = 260;
+        for (int yy = 0; yy < BOOT_LOGO_H; yy++)
+            for (int xx = 0; xx < BOOT_LOGO_W; xx++) {
+                uint8_t v = BOOT_LOGO[yy * BOOT_LOGO_W + xx];
+                canvas.drawPixel(lx + xx, ly + yy, canvas.color565(v, v, v));
+            }
     }
-    epd_flush(epd_mode_t::epd_quality);
+    int bw = 240, bh = 8, bx = (SCREEN_W - bw) / 2, by = 480;
+    canvas.fillRoundRect(bx, by, bw, bh, 4, COL_V2_WHITE);
+    canvas.drawRoundRect(bx, by, bw, bh, 4, COL_V2_BLACK);
+    int fw = max(6, bw * constrain(pct, 0, 100) / 100);
+    canvas.fillRoundRect(bx, by, fw, bh, 4, COL_V2_BLACK);
+    epd_flush(first_draw ? epd_mode_t::epd_quality : epd_mode_t::epd_fast);
+}
+
+static void show_splash(const String& subtitle = "") {
+    show_splash_progress(15, true);
+    (void)subtitle;
 }
 
 // 首屏状态行：文字叠加在首屏底部（快刷，不做全屏慢闪；用于 连接WiFi/加载书架 等进度提示）
@@ -1725,6 +1734,8 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
             if (is_push) g_pending_sync = true; // 离线看书打脏标记，回家补推
             return;
         }
+    } else {
+        v2_rtc_sync_from_ntp(); // Wi-Fi 已连时也顺手校准一次北京时间到硬件 RTC
     }
 
     net_lock();
@@ -2609,9 +2620,11 @@ static void turn_page(int delta) {
     g_last_auto_turn_ms = millis();
     g_pending_sync = true; // 记为本地新进度，退出/休眠时统一短连推云端（翻页过程 0 联网）
 
-    bool do_full = (g_v2.full_refresh_every > 0) && (g_fast_count % g_v2.full_refresh_every == 0);
-    // v2.6: 用 epd_fast 单次快刷（绝不闪两下），全刷间隔默认20页并支持关闭，告别频繁闪屏！
-    epd_mode_t mode = do_full ? epd_mode_t::epd_quality : epd_mode_t::epd_fast;
+    bool do_full = (g_v2.refresh_mode == 2) ||
+                   ((g_v2.full_refresh_every > 0) && (g_fast_count % g_v2.full_refresh_every == 0));
+    // v2.7: 支持设置页自由切换 3 档刷新质量（0=极速epd_fast, 1=清晰epd_text, 2=无残影epd_quality）
+    epd_mode_t base_mode = (g_v2.refresh_mode == 0) ? epd_mode_t::epd_fast : epd_mode_t::epd_text;
+    epd_mode_t mode = do_full ? epd_mode_t::epd_quality : base_mode;
 
     unsigned long t0 = millis();
     // 命中 PSRAM 预渲染缓存：直接 0ms 推屏！
@@ -2664,64 +2677,69 @@ static void render_settings() {
     drawUIBold(title, SCREEN_W - 28 - textWidthUI(title), 18);
     canvas.drawFastHLine(24, 62, SCREEN_W - 48, COL_V2_BLACK);
 
-    // 分组 1：排版与显示（行宽/虚线/深色/全刷间隔）
-    int y = 76;
+    // 分组 1：排版与显示（左右边距/刷新模式/虚线/深色/全刷间隔）
+    int y = 72;
     drawUIBold("排版与显示", 28, y);
-    y += 38;
-    canvas.drawRoundRect(24, y, SCREEN_W - 48, 260, 14, COL_V2_BLACK);
-    drawUI("左右边距", 42, y + 16);
+    y += 34;
+    canvas.drawRoundRect(24, y, SCREEN_W - 48, 300, 14, COL_V2_BLACK);
+    drawUI("左右边距", 42, y + 14);
     static const char* M_OPTS[4] = { "极窄", "窄", "中", "宽" };
-    draw_seg_pills_v2(204, y + 12, M_OPTS, 4, constrain(g_v2.margin_mode, 0, 3), 70, 8);
-    canvas.drawFastHLine(42, y + 64, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+    draw_seg_pills_v2(204, y + 10, M_OPTS, 4, constrain(g_v2.margin_mode, 0, 3), 70, 8);
+    canvas.drawFastHLine(42, y + 60, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
-    drawUI("行下浅色虚线", 42, y + 80);
-    draw_v2_switch(canvas, SCREEN_W - 102, y + 82, g_v2.show_underline);
-    canvas.drawFastHLine(42, y + 128, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+    drawUI("刷新质量", 42, y + 74);
+    static const char* RM_OPTS[3] = { "极速", "清晰", "无残影" };
+    draw_seg_pills_v2(204, y + 70, RM_OPTS, 3, constrain(g_v2.refresh_mode, 0, 2), 96, 8);
+    canvas.drawFastHLine(42, y + 120, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
-    drawUI("深色模式", 42, y + 144);
-    draw_v2_switch(canvas, SCREEN_W - 102, y + 146, g_v2.dark_mode);
-    canvas.drawFastHLine(42, y + 192, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+    drawUI("行下浅色虚线", 42, y + 134);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 136, g_v2.show_underline);
+    canvas.drawFastHLine(42, y + 180, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
-    drawUI("全刷间隔", 42, y + 208);
+    drawUI("深色模式", 42, y + 194);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 196, g_v2.dark_mode);
+    canvas.drawFastHLine(42, y + 240, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+
+    drawUI("全刷间隔", 42, y + 254);
     static const char* FR_OPTS[4] = { "10", "20", "30", "关" };
     int fr_idx = (g_v2.full_refresh_every == 10) ? 0 : (g_v2.full_refresh_every == 30) ? 2 : (g_v2.full_refresh_every == 0) ? 3 : 1;
-    draw_seg_pills_v2(204, y + 204, FR_OPTS, 4, fr_idx, 70, 8);
+    draw_seg_pills_v2(204, y + 250, FR_OPTS, 4, fr_idx, 70, 8);
 
     // 分组 2：交互与握持（左右手/自动翻页/180°倒握）
-    y += 276;
+    y += 314;
     drawUIBold("交互与握持", 28, y);
-    y += 38;
-    canvas.drawRoundRect(24, y, SCREEN_W - 48, 196, 14, COL_V2_BLACK);
-    drawUI("翻页习惯", 42, y + 16);
+    y += 34;
+    canvas.drawRoundRect(24, y, SCREEN_W - 48, 180, 14, COL_V2_BLACK);
+    drawUI("翻页习惯", 42, y + 14);
     static const char* HAND_OPTS[2] = { "右手", "左手" };
-    draw_seg_pills_v2(314, y + 12, HAND_OPTS, 2, g_v2.left_hand_mode ? 1 : 0, 90, 10);
-    canvas.drawFastHLine(42, y + 64, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+    draw_seg_pills_v2(314, y + 10, HAND_OPTS, 2, g_v2.left_hand_mode ? 1 : 0, 90, 10);
+    canvas.drawFastHLine(42, y + 60, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
-    drawUI("自动翻页", 42, y + 80);
+    drawUI("自动翻页", 42, y + 74);
     static const char* AUTO_OPTS[4] = { "关", "6s", "10s", "15s" };
     int at_idx = (g_v2.auto_turn_sec == 6) ? 1 : (g_v2.auto_turn_sec == 10) ? 2 : (g_v2.auto_turn_sec == 15) ? 3 : 0;
-    draw_seg_pills_v2(204, y + 76, AUTO_OPTS, 4, at_idx, 70, 8);
-    canvas.drawFastHLine(42, y + 128, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+    draw_seg_pills_v2(204, y + 70, AUTO_OPTS, 4, at_idx, 70, 8);
+    canvas.drawFastHLine(42, y + 120, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
-    drawUI("180° 倒握旋转", 42, y + 144);
-    draw_v2_switch(canvas, SCREEN_W - 102, y + 146, g_v2.auto_rotate_180);
+    drawUI("180° 倒握旋转", 42, y + 134);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 136, g_v2.auto_rotate_180);
 
     // 分组 3：外设与锁屏（蓝牙/自选壁纸）
-    y += 212;
+    y += 194;
     drawUIBold("外设与锁屏", 28, y);
-    y += 38;
-    canvas.drawRoundRect(24, y, SCREEN_W - 48, 132, 14, COL_V2_BLACK);
-    drawUI("蓝牙翻页器", 42, y + 16);
-    draw_v2_switch(canvas, SCREEN_W - 102, y + 18, g_v2.ble_pager_enabled);
-    canvas.drawFastHLine(42, y + 64, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
+    y += 34;
+    canvas.drawRoundRect(24, y, SCREEN_W - 48, 120, 14, COL_V2_BLACK);
+    drawUI("蓝牙翻页器", 42, y + 14);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 16, g_v2.ble_pager_enabled);
+    canvas.drawFastHLine(42, y + 60, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
-    drawUI("锁屏画面", 42, y + 80);
+    drawUI("锁屏画面", 42, y + 74);
     static const char* LOCK_OPTS[2] = { "书封面", "自选图" };
-    draw_seg_pills_v2(256, y + 76, LOCK_OPTS, 2, g_v2.custom_lock_img ? 1 : 0, 118, 12);
+    draw_seg_pills_v2(256, y + 70, LOCK_OPTS, 2, g_v2.custom_lock_img ? 1 : 0, 118, 12);
 
     // 底部提示（纯黑清晰）
-    String tip = "字体与行距可在菜单「版式」中实时调整";
-    drawUI(tip, (SCREEN_W - textWidthUI(tip)) / 2, SCREEN_H - 44);
+    String tip = "字体与统一字号请在菜单「版式」中调整";
+    drawUI(tip, (SCREEN_W - textWidthUI(tip)) / 2, SCREEN_H - 42);
 
     epd_flush(epd_mode_t::epd_fast);
     if (g_touch_q) xQueueReset(g_touch_q);
@@ -2737,42 +2755,45 @@ static void handle_settings_touch(int x, int y) {
     }
     bool changed = false;
     bool need_repaginate = false;
-    // 分组 1: y = 114 .. 374
-    if (y >= 114 && y < 178 && x >= 196) {
+    // 分组 1: y = 106 .. 406 (5 行，每行 60px)
+    if (y >= 106 && y < 166 && x >= 196) {
         g_v2.margin_mode = constrain((x - 204) / 78, 0, 3);
         changed = true; need_repaginate = true;
-    } else if (y >= 178 && y < 242) {
+    } else if (y >= 166 && y < 226 && x >= 196) {
+        g_v2.refresh_mode = constrain((x - 204) / 104, 0, 2);
+        changed = true;
+    } else if (y >= 226 && y < 286) {
         g_v2.show_underline = !g_v2.show_underline;
         changed = true;
-    } else if (y >= 242 && y < 306) {
+    } else if (y >= 286 && y < 346) {
         g_v2.dark_mode = !g_v2.dark_mode;
         changed = true;
-    } else if (y >= 306 && y <= 374 && x >= 196) {
+    } else if (y >= 346 && y <= 406 && x >= 196) {
         int idx = constrain((x - 204) / 78, 0, 3);
         const int vals[4] = { 10, 20, 30, 0 };
         g_v2.full_refresh_every = vals[idx];
         changed = true;
     }
-    // 分组 2: y = 428 .. 624
-    else if (y >= 428 && y < 492 && x >= 300) {
+    // 分组 2: y = 454 .. 634 (3 行，每行 60px)
+    else if (y >= 454 && y < 514 && x >= 300) {
         g_v2.left_hand_mode = (x >= 410);
         changed = true;
-    } else if (y >= 492 && y < 556 && x >= 196) {
+    } else if (y >= 514 && y < 574 && x >= 196) {
         int idx = constrain((x - 204) / 78, 0, 3);
         const int vals[4] = { 0, 6, 10, 15 };
         g_v2.auto_turn_sec = vals[idx];
         g_last_auto_turn_ms = millis();
         changed = true;
-    } else if (y >= 556 && y <= 624) {
+    } else if (y >= 574 && y <= 634) {
         g_v2.auto_rotate_180 = !g_v2.auto_rotate_180;
         changed = true;
     }
-    // 分组 3: y = 678 .. 810
-    else if (y >= 678 && y < 742) {
+    // 分组 3: y = 682 .. 808 (2 行，每行 60px)
+    else if (y >= 682 && y < 742) {
         g_v2.ble_pager_enabled = !g_v2.ble_pager_enabled;
         ble_pager_set_enabled(g_v2.ble_pager_enabled);
         changed = true;
-    } else if (y >= 742 && y <= 816 && x >= 240) {
+    } else if (y >= 742 && y <= 812 && x >= 240) {
         g_v2.custom_lock_img = (x >= 380);
         changed = true;
     }
@@ -2788,11 +2809,32 @@ static void handle_settings_touch(int x, int y) {
     }
 }
 
-// ---------- 版式设置（阅读页内进入：字体 + 行距/段距/首行缩进，选中即重排实时看效果） ----------
-static std::vector<String> g_fonts; // /font/*.bin 全路径
-#define LAYOUT_ROW_H  44   // 版式设置项行高（行距/段距/首行缩进 3 行）
-#define FONT_LIST_Y0 (96 + 3 * LAYOUT_ROW_H + 16) // 字体列表起始 y（3 设置行 + 分隔线）
-#define FONT_ROW_H    48
+// ---------- 版式设置（v2.7：字体家族与统一字号彻底解耦，任意字体均支持 5 档统一字号缩放） ----------
+static std::vector<String> g_fonts;       // 按字体家族去重后的最高清母版 /font/*.bin 路径
+static std::vector<String> g_font_labels; // 纯净字体家族名（去掉 30/36/_大/_小 后缀）
+#define FONT_SIZE_ROW_Y0 84
+#define LAYOUT_ROW_Y0    142
+#define LAYOUT_ROW_H     46   // 版式设置项行高（行距/段距/首行缩进 3 行）
+#define FONT_LIST_Y0     (LAYOUT_ROW_Y0 + 3 * LAYOUT_ROW_H + 18) // 字体列表起始 y
+#define FONT_ROW_H       50
+static const int UNIFIED_FONT_SIZES[5] = { 26, 30, 34, 38, 44 };
+
+static String font_family_name(const String& full_path) {
+    String n = full_path;
+    int sl = n.lastIndexOf('/');
+    if (sl >= 0) n = n.substring(sl + 1);
+    if (n.endsWith(".bin")) n = n.substring(0, n.length() - 4);
+    if (n.endsWith("_大") || n.endsWith("_中") || n.endsWith("_小") || n.endsWith("-大") || n.endsWith("-小")) {
+        n = n.substring(0, n.length() - 4);
+    }
+    while (n.length() > 3 && isDigit(n[n.length() - 1])) {
+        n.remove(n.length() - 1);
+    }
+    while (n.length() > 3 && (n[n.length() - 1] == '_' || n[n.length() - 1] == '-')) {
+        n.remove(n.length() - 1);
+    }
+    return n;
+}
 
 // 档位标签（UI 显示用）
 static const char* LINE_SPACING_NAMES[] = { "紧凑", "标准", "宽松" };
@@ -2818,7 +2860,7 @@ static bool g_layout_dirty = false; // 有未保存的改动
 #define FONT_PAGE_KEY "/weread/cache/fontpage.key"
 
 static String fontpage_key() {
-    String k = "v3|" + g_read_font_path + "|" + String(g_line_spacing) + "|" + String(g_para_gap_mode) + "|" + String(g_para_indent) + "|";
+    String k = "v4|" + g_read_font_path + "|" + String(g_v2.font_size_px) + "|" + String(g_line_spacing) + "|" + String(g_para_gap_mode) + "|" + String(g_para_indent) + "|";
     for (auto& f : g_fonts) { k += f; k += ';'; }
     return k;
 }
@@ -2868,13 +2910,19 @@ static void render_fonts() {
     canvas.fillSprite(COL_V2_WHITE);
     drawUIBold("版式与字体", 24, 18);
     drawUIBold("×", SCREEN_W - 44, 16);
-    canvas.drawFastHLine(24, 68, SCREEN_W - 48, COL_V2_LIGHT_GRAY);
+    canvas.drawFastHLine(24, 68, SCREEN_W - 48, COL_V2_BLACK);
 
-    // ---- 版式三行（行距/段距/首行缩进）：黑色胶囊样式（无文字标签） ----
-    int y = 96;
+    // ---- 统一字号行（与字体彻底解耦，5 档像素字号统一调节） ----
+    drawUI("正文字号", 24, FONT_SIZE_ROW_Y0 + 6);
+    static const char* SZ_LABELS[5] = { "26", "30", "34", "38", "44" };
+    int sz_idx = 2;
+    for (int i = 0; i < 5; i++) if (UNIFIED_FONT_SIZES[i] == g_v2.font_size_px) sz_idx = i;
+    draw_seg_pills_v2(174, FONT_SIZE_ROW_Y0, SZ_LABELS, 5, sz_idx, 62, 7);
+
+    // ---- 版式三行（行距/段距/首行缩进）：黑色胶囊样式 ----
+    int y = LAYOUT_ROW_Y0;
     auto layout_row = [&](const char* label, int val) {
         drawUI(label, 24, y + 4);
-        // 三个胶囊横排（每个 100px 宽，间距 8px）
         int cx = SCREEN_W - 24 - 3 * 100 - 2 * 8;
         for (int i = 0; i < 3; i++) {
             draw_capsule(cx, y, 100, i == val);
@@ -2887,23 +2935,21 @@ static void render_fonts() {
     layout_row("首行缩进", g_para_indent);
 
     // 分隔线
-    canvas.drawFastHLine(24, y + 4, SCREEN_W - 48, TFT_BLACK);
-    y += 16;
+    canvas.drawFastHLine(24, y + 4, SCREEN_W - 48, COL_V2_BLACK);
+    y += 18;
 
-    // ---- 字体列表 ----
-    EdcFont preview; // 预览专用：逐个加载画行，内存只驻留这一个
-    for (size_t i = 0; i < g_fonts.size() && y < SCREEN_H - 60; i++) {
-        String name = g_fonts[i];
-        int slash = name.lastIndexOf('/');
-        if (slash >= 0) name = name.substring(slash + 1);
-        bool cur = (g_fonts[i] == g_read_font_path);
-        if (cur) drawUI("√", 24, y);
-        if (cur) {
-            drawRead(name, 60, y); // 当前正文字体已加载，直接用
-        } else if (preview.load(g_fonts[i].c_str())) {
+    // ---- 字体家族列表（已按家族去重，任选一款均可配合上方统一字号缩放） ----
+    String cur_fam = font_family_name(g_read_font_path);
+    EdcFont preview;
+    for (size_t i = 0; i < g_fonts.size() && y < SCREEN_H - 56; i++) {
+        String name = (i < g_font_labels.size()) ? g_font_labels[i] : font_family_name(g_fonts[i]);
+        bool cur = (name == cur_fam || g_fonts[i] == g_read_font_path);
+        if (cur) drawUIBold("√", 24, y);
+        if (preview.load(g_fonts[i].c_str())) {
+            preview.setTargetHeight(32);
             drawTextFont(preview, name, 60, y);
         } else {
-            drawUI(name + "（加载失败）", 60, y);
+            drawUI(name, 60, y);
         }
         y += FONT_ROW_H;
     }
@@ -2915,23 +2961,35 @@ static void render_fonts() {
 
 static void show_fonts() {
     g_fonts.clear();
+    g_font_labels.clear();
+    struct FamBest { String path; size_t fsize; };
+    std::map<String, FamBest> families;
     File dir = SD.open("/font");
     if (dir) {
         File e;
         while ((e = dir.openNextFile())) {
             if (!e.isDirectory()) {
-                String n = e.name(); // 注意：e.name() 返回的是裸文件名（不带目录！）
-                if (n.endsWith(".bin") && !n.startsWith("._")) // 过滤 macOS 元数据文件
-                    g_fonts.push_back("/font/" + n); // 存完整路径，load 才不会失败
+                String n = e.name();
+                if (n.endsWith(".bin") && !n.startsWith("._")) {
+                    String full = "/font/" + n;
+                    String fam = font_family_name(full);
+                    size_t sz = e.size();
+                    auto it = families.find(fam);
+                    if (it == families.end() || sz > it->second.fsize) {
+                        families[fam] = FamBest{ full, sz };
+                    }
+                }
             }
             e.close();
         }
         dir.close();
     }
-    std::sort(g_fonts.begin(), g_fonts.end());
-    Serial.printf("[字体] 发现 %d 个\n", g_fonts.size());
+    for (auto& kv : families) {
+        g_font_labels.push_back(kv.first);
+        g_fonts.push_back(kv.second.path);
+    }
+    Serial.printf("[字体] 发现 %d 个独立字体家族\n", (int)g_fonts.size());
     g_screen = SCR_FONT;
-    // 预览页整屏缓存：字体清单+当前选择没变就直接出图（省几秒逐字体渲染）
     String key = fontpage_key();
     if (!fontpage_try_load(key)) {
         render_fonts();
@@ -2949,13 +3007,15 @@ static void back_to_reading() {
 static void apply_font(int i) {
     invalidate_prerender();
     Serial.println("[字体] 切换 → " + g_fonts[i]);
-    if (g_read_font.load(g_fonts[i].c_str()) && g_read_font.fontHeight() > 8 && g_read_font.fontHeight() < 200) {
+    if (g_read_font.load(g_fonts[i].c_str()) && g_read_font.nativeHeight() > 8 && g_read_font.nativeHeight() < 200) {
+        g_read_font.setTargetHeight(g_v2.font_size_px);
         g_read_font_path = g_fonts[i];
         config_set("font", g_fonts[i]);
-        Serial.printf("[字体] 已切换，字高=%d，重新分页\n", g_read_font.fontHeight());
+        Serial.printf("[字体] 已切换，原生=%d 统一字号=%d，重新分页\n", g_read_font.nativeHeight(), g_read_font.fontHeight());
     } else {
         Serial.println("[字体] 加载失败/字高异常，保持原字体");
-        g_read_font.load(g_read_font_path.c_str()); // 回滚到原字体（load 失败后对象状态可能脏）
+        g_read_font.load(g_read_font_path.c_str());
+        g_read_font.setTargetHeight(g_v2.font_size_px);
         screen_msg("字体加载失败", g_fonts[i].substring(g_fonts[i].lastIndexOf('/') + 1));
         delay(1500);
     }
@@ -3301,18 +3361,32 @@ static void handle_font_touch(int x, int y) {
     }
     if (y < 60) return; // 顶部其它区域忽略（防误触）
 
+    // 统一字号行 (y = FONT_SIZE_ROW_Y0 .. FONT_SIZE_ROW_Y0 + 46)
+    if (y >= FONT_SIZE_ROW_Y0 - 4 && y < LAYOUT_ROW_Y0 - 4 && x >= 166) {
+        int idx = constrain((x - 174) / 69, 0, 4);
+        int new_sz = UNIFIED_FONT_SIZES[idx];
+        if (g_v2.font_size_px != new_sz) {
+            g_v2.font_size_px = new_sz;
+            v2_settings_save();
+            g_read_font.setTargetHeight(g_v2.font_size_px);
+            g_layout_dirty = true;
+            invalidate_prerender();
+            render_fonts();
+        }
+        return;
+    }
+
     // 版式三行（行距/段距/首行缩进）：黑色胶囊点选
-    if (y >= 96 && y < 96 + 3 * LAYOUT_ROW_H) {
-        int row = (y - 96) / LAYOUT_ROW_H;
+    if (y >= LAYOUT_ROW_Y0 && y < LAYOUT_ROW_Y0 + 3 * LAYOUT_ROW_H) {
+        int row = (y - LAYOUT_ROW_Y0) / LAYOUT_ROW_H;
         int* val = (row == 0) ? &g_line_spacing : (row == 1) ? &g_para_gap_mode : &g_para_indent;
-        // 三个胶囊横排（每个 100px 宽，间距 8px）
         int cx = SCREEN_W - 24 - 3 * 100 - 2 * 8;
         for (int i = 0; i < 3; i++) {
             if (x >= cx && x < cx + 100) {
                 if (*val != i) {
                     *val = i;
-                    g_layout_dirty = true; // 标记有改动（×时重排）
-                    render_fonts(); // 重绘版式页（刷新胶囊选中态）
+                    g_layout_dirty = true;
+                    render_fonts();
                 }
                 return;
             }
@@ -3381,9 +3455,10 @@ static void chapter_stage_ui(const char* stage, int cur, int total) {
 
 void setup() {
     auto cfg = M5.config();
+    cfg.clear_display = false; // v2.7: 禁止 M5.begin() 开机额外闪白清屏，直接上微信读书 Logo！
     M5.begin(cfg);
     Serial.begin(115200);
-    delay(500);
+    delay(150);
     Serial.println("\n=== PaperS3 微信读书 ===");
     // NVS 自愈：损坏/未初始化时擦除重建（否则 esp_wifi_init 报 4353，热点和联网全废）
     {
@@ -3421,7 +3496,8 @@ void setup() {
     g_next_canvas_ok = (next_canvas.createSprite(SCREEN_W, SCREEN_H) != nullptr);
     Serial.printf("[PSRAM] 下一页预渲染画布: %s (剩余 PSRAM=%u KB)\n",
                   g_next_canvas_ok ? "OK" : "降级直绘", (unsigned)(ESP.getFreePsram() / 1024));
-    // 首屏推迟到字体加载完之后（一次就好，不刷两遍）
+    // v2.7: 上电立刻亮微信读书 Logo + 进度条(20%)，绝不先白闪两轮！
+    show_splash_progress(20, true);
 
     // 触摸采集任务（10ms 高频，渲染/刷新期间也不丢点按）
     g_touch_q = xQueueCreate(8, sizeof(TouchPoint));
@@ -3481,14 +3557,15 @@ void setup() {
             g_read_font_path = UI_FONT_FALLBACK;
         }
         if (!g_read_font.load(g_read_font_path.c_str()) ||
-            g_read_font.fontHeight() < 8 || g_read_font.fontHeight() > 200) {
+            g_read_font.nativeHeight() < 8 || g_read_font.nativeHeight() > 200) {
             Serial.println("[font] 正文字体加载失败/异常，回滚文楷");
             g_read_font.load(UI_FONT_FALLBACK);
             g_read_font_path = UI_FONT_FALLBACK;
         }
-        Serial.printf("[font] 正文 %s 字高=%d\n", g_read_font_path.c_str(), g_read_font.fontHeight());
+        g_read_font.setTargetHeight(g_v2.font_size_px);
+        Serial.printf("[font] 正文 %s 原生=%d 统一字号=%d\n", g_read_font_path.c_str(), g_read_font.nativeHeight(), g_read_font.fontHeight());
     }
-    show_splash(); // 恢复微信读书开机 Logo 首屏（仅刷这一次，不连刷中间状态，拒绝大白屏与狂闪）
+    show_splash_progress(70, false); // 进度条推进到 70%（局部快刷，不闪全屏）
 
     // v2.3 极速秒开：若上次正在看书且 SD 已有目录与当前章缓存，立刻秒进阅读页，把 Wi-Fi 与进度同步放到后台跑（不卡屏幕操作！）
     if (storage_sd_ok() && WR.wifi_ssid.length() > 0 && SD.exists("/weread/state.json")) {

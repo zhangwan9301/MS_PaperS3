@@ -33,6 +33,13 @@ void v2_settings_load() {
         g_v2.margin_mode = doc["margin_mode"] | 1;
         if (g_v2.margin_mode < 0 || g_v2.margin_mode > 3) g_v2.margin_mode = 1;
         g_v2.show_underline = doc["show_underline"] | true;
+        g_v2.font_size_px = doc["font_size_px"] | 34;
+        if (g_v2.font_size_px != 26 && g_v2.font_size_px != 30 && g_v2.font_size_px != 34 &&
+            g_v2.font_size_px != 38 && g_v2.font_size_px != 44) {
+            g_v2.font_size_px = 34;
+        }
+        g_v2.refresh_mode = doc["refresh_mode"] | 1;
+        if (g_v2.refresh_mode < 0 || g_v2.refresh_mode > 2) g_v2.refresh_mode = 1;
     }
     f.close();
 }
@@ -52,6 +59,8 @@ void v2_settings_save() {
     doc["ble_pager_enabled"] = g_v2.ble_pager_enabled;
     doc["margin_mode"] = g_v2.margin_mode;
     doc["show_underline"] = g_v2.show_underline;
+    doc["font_size_px"] = g_v2.font_size_px;
+    doc["refresh_mode"] = g_v2.refresh_mode;
     serializeJson(doc, f);
     f.close();
 }

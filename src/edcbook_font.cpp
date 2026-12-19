@@ -80,11 +80,21 @@ int EdcFont::findGlyph(uint16_t cp) const {
     return -1;
 }
 
+void EdcFont::setTargetHeight(int px) {
+    if (px < 0) px = 0;
+    if (target_height_ == px) return;
+    target_height_ = px;
+    // 字号变化时清空字形缓存，按新字号重采样并缓存进 PSRAM
+    for (auto& kv : cache_) heap_caps_free(kv.second.pix);
+    cache_.clear();
+    cache_bytes_ = 0;
+}
+
 bool EdcFont::decodeGlyph(int idx, std::vector<uint8_t>& out, int& w, int& h, int& xo, int& yo, int& adv) {
     if (idx < 0 || idx >= (int)entries_.size()) return false;
     const Entry& e = entries_[idx];
 
-    // 命中字形缓存：免 SD 读 + 免霍夫曼解码（翻页提速主力）
+    // 命中字形缓存：免 SD 读 + 免霍夫曼解码 + 免重采样（翻页提速主力）
     auto it = cache_.find(e.cp);
     if (it != cache_.end()) {
         const GCEnt& g = it->second;
@@ -93,10 +103,20 @@ bool EdcFont::decodeGlyph(int idx, std::vector<uint8_t>& out, int& w, int& h, in
         return true;
     }
 
-    w = e.w; h = e.h; xo = e.xo; yo = e.yo; adv = e.adv;
-    out.assign((size_t)w * h, 15); // 默认白
-    if (e.size == 0 || w == 0 || h == 0) return true; // 空白字符（无 SD 读，无需缓存）
+    int nw = e.w, nh = e.h, nxo = e.xo, nyo = e.yo, nadv = e.adv;
+    bool need_scale = (target_height_ > 0 && font_height_ > 0 && target_height_ != font_height_);
+    float sc = need_scale ? ((float)target_height_ / (float)font_height_) : 1.0f;
 
+    if (e.size == 0 || nw == 0 || nh == 0) {
+        w = 0; h = 0;
+        xo = (int)roundf(nxo * sc);
+        yo = (int)roundf(nyo * sc);
+        adv = max(1, (int)roundf(nadv * sc));
+        out.clear();
+        return true; // 空白字符（无 SD 读，无需缓存）
+    }
+
+    std::vector<uint8_t> raw_pix((size_t)nw * nh, 15);
     uint8_t* bmp = (uint8_t*)heap_caps_malloc(e.size, MALLOC_CAP_SPIRAM);
     if (!bmp) return false;
     bool okr = readAt(e.off, bmp, e.size);
@@ -106,7 +126,7 @@ bool EdcFont::decodeGlyph(int idx, std::vector<uint8_t>& out, int& w, int& h, in
     //   "0"       → 白(15)
     //   "10"      → 黑(0)
     //   "11"+4bit → 灰度(1..14)
-    int total = w * h;
+    int total = nw * nh;
     int px = 0;
     size_t bytepos = 0;
     int bitpos = 7;
@@ -119,16 +139,53 @@ bool EdcFont::decodeGlyph(int idx, std::vector<uint8_t>& out, int& w, int& h, in
     while (px < total) {
         int b0 = readBit();
         if (b0 < 0) break;
-        if (b0 == 0) { out[px++] = 15; continue; }
+        if (b0 == 0) { raw_pix[px++] = 15; continue; }
         int b1 = readBit();
         if (b1 < 0) break;
-        if (b1 == 0) { out[px++] = 0; continue; }
-        // "11" + 4bit 灰度
+        if (b1 == 0) { raw_pix[px++] = 0; continue; }
         int g = 0;
         for (int k = 0; k < 4; k++) { int bb = readBit(); if (bb < 0) break; g = (g << 1) | bb; }
-        out[px++] = (uint8_t)g;
+        raw_pix[px++] = (uint8_t)g;
     }
     heap_caps_free(bmp);
+
+    if (!need_scale) {
+        w = nw; h = nh; xo = nxo; yo = nyo; adv = nadv;
+        out.swap(raw_pix);
+    } else {
+        // 高质量双线性重采样（从高分辨率母版字体平滑缩放到统一目标字号）
+        w = max(1, (int)roundf(nw * sc));
+        h = max(1, (int)roundf(nh * sc));
+        xo = (int)roundf(nxo * sc);
+        yo = (int)roundf(nyo * sc);
+        adv = max(1, (int)roundf(nadv * sc));
+        out.assign((size_t)w * h, 15);
+        float inv = 1.0f / sc;
+        for (int dy = 0; dy < h; dy++) {
+            float sy = (dy + 0.5f) * inv - 0.5f;
+            int y0 = (int)floorf(sy);
+            float fy = sy - y0;
+            int y1 = y0 + 1;
+            if (y0 < 0) { y0 = 0; fy = 0; }
+            if (y1 >= nh) y1 = nh - 1;
+            for (int dx = 0; dx < w; dx++) {
+                float sx = (dx + 0.5f) * inv - 0.5f;
+                int x0 = (int)floorf(sx);
+                float fx = sx - x0;
+                int x1 = x0 + 1;
+                if (x0 < 0) { x0 = 0; fx = 0; }
+                if (x1 >= nw) x1 = nw - 1;
+                float v00 = raw_pix[(size_t)y0 * nw + x0];
+                float v10 = raw_pix[(size_t)y0 * nw + x1];
+                float v01 = raw_pix[(size_t)y1 * nw + x0];
+                float v11 = raw_pix[(size_t)y1 * nw + x1];
+                float top = v00 + (v10 - v00) * fx;
+                float bot = v01 + (v11 - v01) * fx;
+                int v = (int)roundf(top + (bot - top) * fy);
+                out[(size_t)dy * w + dx] = (uint8_t)constrain(v, 0, 15);
+            }
+        }
+    }
 
     // 写入缓存（预算超出整体清空）
     if (cache_bytes_ + (size_t)w * h > CACHE_CAP) {
@@ -148,11 +205,18 @@ bool EdcFont::decodeGlyph(int idx, std::vector<uint8_t>& out, int& w, int& h, in
 int EdcFont::textWidth(const String& utf8) {
     const uint8_t* p = (const uint8_t*)utf8.c_str();
     int width = 0;
+    bool need_scale = (target_height_ > 0 && font_height_ > 0 && target_height_ != font_height_);
+    float sc = need_scale ? ((float)target_height_ / (float)font_height_) : 1.0f;
+    int fh = fontHeight();
     while (*p) {
         uint32_t cp = nextCodepoint(p);
         if (cp == 0) break;
         int idx = findGlyph((uint16_t)cp);
-        width += (idx >= 0) ? entries_[idx].adv : font_height_ / 2;
+        if (idx >= 0) {
+            width += need_scale ? max(1, (int)roundf(entries_[idx].adv * sc)) : entries_[idx].adv;
+        } else {
+            width += fh / 2;
+        }
     }
     return width;
 }

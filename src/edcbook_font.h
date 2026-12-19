@@ -14,7 +14,9 @@ class EdcFont {
 public:
     bool load(const char* path);          // 从 SD 加载 .bin（索引进 PSRAM）
     bool loaded() const { return loaded_; }
-    int  fontHeight() const { return font_height_; }
+    int  nativeHeight() const { return font_height_; }
+    int  fontHeight() const { return (target_height_ > 0) ? target_height_ : font_height_; }
+    void setTargetHeight(int px);         // 统一字号缩放（0=原生字高，>0=双线性超采样统一字号）
 
     // 查找字符条目；返回索引或 -1
     int findGlyph(uint16_t cp) const;
@@ -47,6 +49,7 @@ private:
     static const size_t CACHE_CAP = 1536 * 1024; // 超出即整体清空（书是顺序读的，偶发清空无伤）
     bool loaded_ = false;
     int  font_height_ = 0;
+    int  target_height_ = 0;       // 0=原生字高, >0=统一目标字号（双线性重采样后缓存进 PSRAM）
     uint32_t char_count_ = 0;
     std::vector<Entry> entries_;   // 索引放 PSRAM
     File file_;                     // 保持文件句柄读位图
