@@ -931,8 +931,13 @@ bool uploadProgress(const String& bookId, const String& chapterUid, int chapterI
     String rn = String(random(0, 1000));
 
     String clean_sm = summary;
+    clean_sm.replace("\r", "");
+    clean_sm.replace("\n", " ");
     clean_sm.trim();
-    if (clean_sm.length() > 72) clean_sm = clean_sm.substring(0, 72);
+    if (clean_sm.length() > 72) {
+        size_t cut = utf8_safe_cut(clean_sm.c_str(), 72);
+        clean_sm = clean_sm.substring(0, cut);
+    }
 
     std::vector<std::pair<String,String>> p;
     p.push_back({"appId", web_app_id()});

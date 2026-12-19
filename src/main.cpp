@@ -1545,8 +1545,13 @@ static String get_current_page_summary() {
     for (int i = c.blk; i < (int)g_blocks.size(); i++) {
         if (g_blocks[i].is_image) continue;
         int start = (i == c.blk) ? c.off : 0;
-        if (start >= (int)g_blocks[i].text.length()) continue;
-        String s = g_blocks[i].text.substring(start, min((int)g_blocks[i].text.length(), start + 72));
+        int blen = (int)g_blocks[i].text.length();
+        if (start >= blen) continue;
+        int end = min(blen, start + 66);
+        while (end > start && ((uint8_t)g_blocks[i].text[end] & 0xC0) == 0x80) end--;
+        String s = g_blocks[i].text.substring(start, end);
+        s.replace("\r", "");
+        s.replace("\n", " ");
         s.trim();
         if (s.length()) return s;
     }
