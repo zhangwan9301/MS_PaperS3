@@ -2404,15 +2404,10 @@ static void render_fonts() {
     drawUI("加载字体预览...", 24, 400);
     epd_flush(epd_mode_t::epd_fast);
 
-    canvas.fillSprite(TFT_WHITE);
-    drawUI("版式", 20, 16);
-    // 右上角 × 关闭按钮（点 × 才重排回阅读页，改设置不实时退出）
-    drawUI("×", SCREEN_W - 40, 12);
-    // 状态栏（开关⏻+WiFi+电量 最右，× 在图标左边）
-    int fsx = SCREEN_W - 60;
-    fsx -= draw_battery_icon(fsx - 36, 10) + 10;
-    fsx -= draw_wifi_icon(fsx - 28, 12) + 10;
-    drawUI("⏻", fsx - 24, 10);
+    canvas.fillSprite(COL_V2_WHITE);
+    drawUIBold("版式与字体", 24, 18);
+    drawUIBold("×", SCREEN_W - 44, 16);
+    canvas.drawFastHLine(24, 68, SCREEN_W - 48, COL_V2_LIGHT_GRAY);
 
     // ---- 版式三行（行距/段距/首行缩进）：黑色胶囊样式（无文字标签） ----
     int y = 96;
@@ -2517,15 +2512,11 @@ static int toc_row_h() { return ui_line_h() + 10; }
 static int toc_per_page() { return (SCREEN_H - TOC_LIST_Y0 - 70) / toc_row_h(); }
 
 static void render_toc() {
-    canvas.fillSprite(TFT_WHITE);
-    drawUI("目录", 20, 16);
-    drawUI(truncate_px(g_cur_book.title, 240), 110, 16);
-    // 状态栏（开关⏻+WiFi+电量 最右，"返回"在图标左边）
-    int tsx = SCREEN_W - 20 - textWidthUI("返回") - 8;
-    tsx -= draw_battery_icon(tsx - 36, 10) + 10;
-    tsx -= draw_wifi_icon(tsx - 28, 12) + 10;
-    drawUI("⏻", tsx - 24, 10);
-    drawUI("返回", SCREEN_W - 20 - textWidthUI("返回"), 16);
+    canvas.fillSprite(COL_V2_WHITE);
+    drawUIBold("目录", 24, 18);
+    drawUIGray(truncate_px(g_cur_book.title, 260), 110, 18, 95);
+    drawUIBold("返回", SCREEN_W - 24 - textWidthUI("返回"), 18);
+    canvas.drawFastHLine(24, 68, SCREEN_W - 48, COL_V2_LIGHT_GRAY);
 
     int per = toc_per_page();
     int total_pages = max(1, ((int)g_chapters.size() + per - 1) / per);
