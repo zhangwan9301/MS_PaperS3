@@ -28,6 +28,7 @@
 #include "network_diag.h"
 #include "v2_settings.h"
 #include "ble_pager.h"
+#include "wallpapers_builtin.h"
 #include <esp_sleep.h>
 // qrcodegen 的枚举 Ecc::LOW/HIGH 与 Arduino 的 LOW/HIGH 宏冲突，包含前先 undef
 #undef LOW
@@ -2132,7 +2133,7 @@ static void open_book(int shelf_idx, int ch_idx_1based = 1) {
     open_chapter(ch_idx_1based - 1);
 }
 
-// ---------- v2.9 优雅真关机（轮播 /pic/poweroff_*.jpg 壁纸 + 关机前自动同步） ----------
+// ---------- v2.12 优雅真关机（优先 TF 卡 /pic/poweroff_*.jpg，内置 3 张水墨/眠猫壁纸自动轮播 + 关机前同步） ----------
 static void do_power_off() {
     Serial.println("[关机] 准备真关机，先同步进度并轮播关机壁纸...");
     g_reader_menu_open = false;
@@ -2146,26 +2147,35 @@ static void do_power_off() {
 
     canvas.fillSprite(COL_V2_WHITE);
     String wall = v2_next_poweroff_image();
-    int drawn = wall.length() ? img_render::draw(&canvas, wall, 0, 0, SCREEN_W, SCREEN_H - 72) : 0;
+    int drawn = wall.length() ? img_render::draw(&canvas, wall, 0, 0, SCREEN_W, SCREEN_H) : 0;
     if (drawn <= 0) {
-        drawUIBold("微信读书", (SCREEN_W - textWidthUI("微信读书")) / 2, 400);
+        // 使用内置 3 张 540x960 极简水墨/眠猫关机壁纸轮播（无需手动拷 TF 卡即可直接生效！）
+        int idx = g_v2.poweroff_img_idx % 3;
+        g_v2.poweroff_img_idx = (idx + 1) % 3;
+        v2_settings_save();
+        canvas.drawJpg(BUILTIN_POWEROFF_WALLS[idx], BUILTIN_POWEROFF_LENS[idx], 0, 0);
+        Serial.printf("[关机壁纸] 使用内置轮播第 %d/3 张\n", idx + 1);
     }
-    canvas.drawFastHLine(28, SCREEN_H - 70, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
+    // 底部极简双线藏书票关机标签卡
+    int cx = 110, cy = SCREEN_H - 90, cw = SCREEN_W - 220, ch = 56;
+    canvas.fillRoundRect(cx, cy, cw, ch, 12, COL_V2_WHITE);
+    canvas.drawRoundRect(cx, cy, cw, ch, 12, COL_V2_BLACK);
+    canvas.drawRoundRect(cx + 3, cy + 3, cw - 6, ch - 6, 9, COL_V2_BLACK);
     String hint = "已关机 · 短按侧键开机";
-    drawUI(hint, (SCREEN_W - textWidthUI(hint)) / 2, SCREEN_H - 50);
+    drawUI(hint, (SCREEN_W - textWidthUI(hint)) / 2, cy + 12);
     epd_flush(epd_mode_t::epd_quality);
     M5.Display.waitDisplay();
     delay(80);
     M5.Power.powerOff();
 }
 
-// ---------- v2.9 两级智能休眠：优雅默认书封(无封面时用 /pic/sleep_default.jpg) + 静默同步 + 硬件双击唤醒 ----------
+// ---------- v2.12 梦大同款「藏书票 Ex-Libris」优雅休眠书封（内置水墨书封零配置生效 + 静默同步 + 硬件双击唤醒） ----------
 static void enter_sleep() {
     Serial.println("[睡眠] 瞬间进入休眠...");
     g_reader_menu_open = false;
     g_center_tap_pending = false;
 
-    // 1. 先立刻保存本地进度与 state.json，并 0 等待立即把锁屏画面刷上屏
+    // 1. 先立刻保存本地进度与 state.json，并 0 等待立即把藏书票锁屏画面刷上屏
     if (g_cur_book.bookId.length()) {
         progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         JsonDocument doc;
@@ -2184,31 +2194,45 @@ static void enter_sleep() {
     if (g_v2.custom_lock_img) {
         String wall = v2_find_custom_lock_image();
         if (wall.length()) {
-            drawn = img_render::draw(&canvas, wall, 0, 0, SCREEN_W, SCREEN_H - 120);
+            drawn = img_render::draw(&canvas, wall, 0, 0, SCREEN_W, SCREEN_H);
         }
     }
     if (drawn <= 0 && g_cur_book.bookId.length()) {
         BookEntry& b = g_cur_book;
         String cp = b.cover.length() ? img_render::cached(b.cover) : "";
-        drawn = cp.length() ? img_render::draw(&canvas, cp, 0, 24, SCREEN_W, SCREEN_H - 156) : 0;
+        drawn = cp.length() ? img_render::draw(&canvas, cp, 0, 0, SCREEN_W, SCREEN_H - 180) : 0;
     }
-    // 无书封（如导入 TXT）时，优先使用 TF 卡 /pic/sleep_default.jpg 优雅水墨书封！
     if (drawn <= 0) {
         String def_wall = v2_find_default_sleep_image();
         if (def_wall.length()) {
-            drawn = img_render::draw(&canvas, def_wall, 0, 0, SCREEN_W, SCREEN_H - 124);
+            drawn = img_render::draw(&canvas, def_wall, 0, 0, SCREEN_W, SCREEN_H);
         }
     }
-    if (drawn <= 0 && g_cur_book.bookId.length()) {
-        draw_v2_book_placeholder(canvas, (SCREEN_W - 220) / 2, 240, 220, 310, g_cur_book.title);
+    if (drawn <= 0) {
+        // 直接绘制内置 540x960 水墨古籍书封（无需拷 TF 卡即刻生效！）
+        canvas.drawJpg(WALL_SLEEP_DEFAULT, WALL_SLEEP_DEFAULT_LEN, 0, 0);
     }
-    canvas.drawFastHLine(28, SCREEN_H - 122, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
+
+    // 底部梦大风格「藏书票 Ex-Libris」双线留白书籍信息卡
+    int card_x = 36, card_y = SCREEN_H - 216, card_w = SCREEN_W - 72, card_h = 184;
+    canvas.fillRect(card_x, card_y, card_w, card_h, COL_V2_WHITE);
+    canvas.drawRect(card_x, card_y, card_w, card_h, COL_V2_BLACK);
+    canvas.drawRect(card_x + 1, card_y + 1, card_w - 2, card_h - 2, COL_V2_BLACK);
+    canvas.drawRect(card_x + 6, card_y + 6, card_w - 12, card_h - 12, COL_V2_BLACK);
+
+    String tag = "EX LIBRIS · 正在阅读";
+    drawUIGray(tag, (SCREEN_W - textWidthUI(tag)) / 2, card_y + 18, 95);
+    canvas.drawFastHLine(card_x + 48, card_y + 56, card_w - 96, COL_V2_LIGHT_GRAY);
+
     if (g_cur_book.bookId.length()) {
-        String t = truncate_px(String("《") + g_cur_book.title.c_str() + "》", SCREEN_W - 56);
-        drawUIBold(t, (SCREEN_W - textWidthUI(t)) / 2, SCREEN_H - 108);
+        String t = truncate_px(String("《") + g_cur_book.title.c_str() + "》", card_w - 40);
+        drawUIBold(t, (SCREEN_W - textWidthUI(t)) / 2, card_y + 68);
+        int book_pct = g_chapters.empty() ? g_cur_book.progress : (int)((long)(g_ch_idx + 1) * 100 / g_chapters.size());
+        String sub = "第 " + String(g_ch_idx + 1) + " 章 · 已读 " + String(book_pct) + "%";
+        drawUIGray(sub, (SCREEN_W - textWidthUI(sub)) / 2, card_y + 110, 95);
     }
-    String hint = "已休眠 · 双击屏幕唤醒";
-    drawUI(hint, (SCREEN_W - textWidthUI(hint)) / 2, SCREEN_H - 56);
+    String hint = "双击屏幕唤醒";
+    drawUI(hint, (SCREEN_W - textWidthUI(hint)) / 2, card_y + 144);
 
     epd_flush(epd_mode_t::epd_quality);
     M5.Display.waitDisplay();
