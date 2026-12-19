@@ -1641,9 +1641,30 @@ static bool ensure_wifi_short_connect(bool& opened_by_sync) {
     return false;
 }
 
+// 底部 6px 局部同步进度条（仅刷新屏幕最底边 8px 细条，绝不闪动正文，0=清除隐藏）
+static void draw_sync_bottom_bar(int pct) {
+    bool dark = g_v2.dark_mode && (g_screen == SCR_READING);
+    uint16_t bg = dark ? COL_V2_BLACK : COL_V2_WHITE;
+    uint16_t fg = dark ? COL_V2_WHITE : COL_V2_BLACK;
+    uint16_t tr = dark ? COL_V2_DARK_TRACK : COL_V2_LIGHT_GRAY;
+    int by = SCREEN_H - 10;
+    M5.Display.setEpdMode(epd_mode_t::epd_fast);
+    while (M5.Display.displayBusy()) delay(1);
+    if (pct <= 0) {
+        M5.Display.fillRect(28, by, SCREEN_W - 56, 6, bg);
+        return;
+    }
+    int bw = SCREEN_W - 56;
+    int fw = max(8, bw * constrain(pct, 0, 100) / 100);
+    M5.Display.fillRect(28, by, bw, 6, tr);
+    M5.Display.fillRect(28, by, fw, 6, fg);
+}
+
 // 后台非阻塞云端进度拉取（开机秒开/唤醒秒醒时在后台跑，完全不卡界面操作！）
 static volatile bool g_bg_sync_running = false;
 static volatile bool g_bg_sync_ready = false;
+static volatile int  g_bg_sync_pct = 0; // 0=空闲, 20=连WiFi, 65=查进度, 100=完成
+static int           g_bg_sync_drawn_pct = 0;
 static bool g_bg_sync_opened_wifi = false;
 static String g_bg_sync_book;
 static weread_api::CloudProgress g_bg_sync_cp;
@@ -1653,7 +1674,9 @@ static void bg_pull_sync_task(void*) {
     bool opened_wifi = false;
     bool ok = false;
     weread_api::CloudProgress cp;
+    g_bg_sync_pct = 25;
     if (WiFi.status() == WL_CONNECTED || ensure_wifi_short_connect(opened_wifi)) {
+        g_bg_sync_pct = 65;
         if (WR.hasValidCookie()) {
             net_lock();
             String err;
@@ -1665,9 +1688,11 @@ static void bg_pull_sync_task(void*) {
     g_bg_sync_opened_wifi = opened_wifi;
     if (ok) {
         g_bg_sync_cp = cp;
+        g_bg_sync_pct = 100;
         g_bg_sync_ready = true;
-    } else if (opened_wifi) {
-        WiFi.disconnect(true, false);
+    } else {
+        if (opened_wifi) WiFi.disconnect(true, false);
+        g_bg_sync_pct = 0;
     }
     g_bg_sync_running = false;
     vTaskDelete(nullptr);
@@ -1678,11 +1703,20 @@ static void start_bg_pull_sync(const String& bookId) {
     if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) return;
     g_bg_sync_book = bookId;
     g_bg_sync_ready = false;
+    g_bg_sync_pct = 15;
     g_bg_sync_running = true;
     xTaskCreatePinnedToCore(bg_pull_sync_task, "bgsync", 10240, nullptr, 1, nullptr, 1);
 }
 
 static void apply_bg_pull_sync_if_ready() {
+    // 实时把后台同步进度映射到底部 6px 细进度条（主线程安全绘制）
+    int cur_pct = g_bg_sync_pct;
+    if (cur_pct != g_bg_sync_drawn_pct) {
+        g_bg_sync_drawn_pct = cur_pct;
+        if (g_screen == SCR_READING && !g_reader_menu_open) {
+            draw_sync_bottom_bar(cur_pct);
+        }
+    }
     if (!g_bg_sync_ready) return;
     g_bg_sync_ready = false;
     weread_api::CloudProgress cp = g_bg_sync_cp;
@@ -1717,8 +1751,11 @@ static void apply_bg_pull_sync_if_ready() {
             progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         } else {
             Serial.printf("[后台同步] 本地已是最新 (本地 ch=%d, 云端 ch=%d)\n", g_ch_idx + 1, cloud_ch_idx + 1);
+            if (g_screen == SCR_READING && !g_reader_menu_open) draw_sync_bottom_bar(0);
         }
     }
+    g_bg_sync_pct = 0;
+    g_bg_sync_drawn_pct = 0;
     if (opened_wifi && g_screen == SCR_READING) {
         Serial.println("[省电] 后台同步完毕，关闭 Wi-Fi 射频");
         WiFi.disconnect(true, false);
@@ -1728,15 +1765,19 @@ static void apply_bg_pull_sync_if_ready() {
 // 双向智能同步：先查云端进度，进度只进不退绝不覆盖手机；同步完若在阅读中立即断 WiFi 省电
 static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
     if (!g_cur_book.bookId.length() || g_chapters.empty()) return;
+    bool show_bar = (g_screen == SCR_READING && !g_reader_menu_open);
+    if (show_bar) draw_sync_bottom_bar(20);
     bool opened_wifi = false;
     if (WiFi.status() != WL_CONNECTED) {
         if (!allow_wifi_connect || !ensure_wifi_short_connect(opened_wifi)) {
             if (is_push) g_pending_sync = true; // 离线看书打脏标记，回家补推
+            if (show_bar) draw_sync_bottom_bar(0);
             return;
         }
     } else {
         v2_rtc_sync_from_ntp(); // Wi-Fi 已连时也顺手校准一次北京时间到硬件 RTC
     }
+    if (show_bar) draw_sync_bottom_bar(60);
 
     net_lock();
     weread_api::CloudProgress cp;
@@ -1801,6 +1842,11 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
         net_unlock();
     }
 
+    if (show_bar) {
+        draw_sync_bottom_bar(100);
+        delay(120);
+        draw_sync_bottom_bar(0);
+    }
     // 按需短连省电：阅读中同步完成且本章已缓存时，立即断 Wi-Fi 射频
     if (opened_wifi && g_screen == SCR_READING) {
         Serial.println("[省电] 同步完毕，立即关闭 Wi-Fi 射频");

@@ -66,29 +66,56 @@ void v2_settings_save() {
 }
 
 void v2_rtc_sync_from_ntp() {
+    static unsigned long s_last_ntp_ok_ms = 0;
+    // 10 分钟内已经校准过则跳过等待，加快同步速度
+    if (s_last_ntp_ok_ms > 0 && (millis() - s_last_ntp_ok_ms < 10UL * 60 * 1000)) return;
+
     // 强制等待真实 NTP 报文完成（不能只看 getLocalTime，否则会被 BM8563 旧错误时间短路跳过！）
     sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
     configTime(0, 0, "ntp.aliyun.com", "cn.pool.ntp.org", "time.nist.gov");
     unsigned long t0 = millis();
-    while (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED && millis() - t0 < 3500) {
+    while (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED && millis() - t0 < 3000) {
         delay(50);
     }
     if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+        s_last_ntp_ok_ms = millis();
         time_t now = time(nullptr);
         struct tm utc_tm;
         gmtime_r(&now, &utc_tm);
         if (M5.Rtc.isEnabled()) {
-            m5::rtc_datetime_t dt;
-            dt.date.year = utc_tm.tm_year + 1900;
-            dt.date.month = utc_tm.tm_mon + 1;
-            dt.date.date = utc_tm.tm_mday;
-            dt.date.weekDay = utc_tm.tm_wday;
-            dt.time.hours = utc_tm.tm_hour;
-            dt.time.minutes = utc_tm.tm_min;
-            dt.time.seconds = utc_tm.tm_sec;
-            M5.Rtc.setDateTime(dt);
-            Serial.printf("[RTC] 真实 NTP 校时成功，北京时间(UTC+8): %02d:%02d\n",
-                          (dt.time.hours + 8) % 24, dt.time.minutes);
+            // 读取当前 BM8563 时间，只有误差 >= 60 秒（或未初始化）时才写入校准
+            auto cur = M5.Rtc.getDateTime();
+            bool need_write = (cur.date.year < 2024 || cur.date.year > 2099);
+            if (!need_write) {
+                struct tm rtm = {};
+                rtm.tm_year = cur.date.year - 1900;
+                rtm.tm_mon  = cur.date.month - 1;
+                rtm.tm_mday = cur.date.date;
+                rtm.tm_hour = cur.time.hours;
+                rtm.tm_min  = cur.time.minutes;
+                rtm.tm_sec  = cur.time.seconds;
+                // 粗略同日/跨日秒差判断（mktime 在 UTC 模式下等价 timegm）
+                time_t rtc_t = mktime(&rtm);
+                long diff = (long)(now - rtc_t);
+                if (diff < 0) diff = -diff;
+                if (diff >= 60) need_write = true;
+            }
+            if (need_write) {
+                m5::rtc_datetime_t dt;
+                dt.date.year = utc_tm.tm_year + 1900;
+                dt.date.month = utc_tm.tm_mon + 1;
+                dt.date.date = utc_tm.tm_mday;
+                dt.date.weekDay = utc_tm.tm_wday;
+                dt.time.hours = utc_tm.tm_hour;
+                dt.time.minutes = utc_tm.tm_min;
+                dt.time.seconds = utc_tm.tm_sec;
+                M5.Rtc.setDateTime(dt);
+                Serial.printf("[RTC] 误差>=1分钟，已校准北京时间(UTC+8): %02d:%02d\n",
+                              (dt.time.hours + 8) % 24, dt.time.minutes);
+            } else {
+                Serial.printf("[RTC] 时钟误差<1分钟，无需写入 (%02d:%02d)\n",
+                              (utc_tm.tm_hour + 8) % 24, utc_tm.tm_min);
+            }
         }
     } else {
         Serial.println("[RTC] NTP 校时超时，暂保持原时钟");
