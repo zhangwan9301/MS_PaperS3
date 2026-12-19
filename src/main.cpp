@@ -941,8 +941,11 @@ static String resolve_img(const String& ref) {
 
 // ---------- 版式参数（v0.2.9：行距/段距/首行缩进可调，存 config.json） ----------
 // 中文排版规范：版心左右等宽居中；段首缩进两个中文字符；段间距 > 行间距
-// 动态左右边距（行宽可调）：0=宽行(24px), 1=标准(40px), 2=窄行(56px)
-static int body_margin()    { return (g_v2.margin_mode == 0) ? 24 : (g_v2.margin_mode == 2) ? 56 : 40; }
+// 动态左右边距（4档可调）：0=极窄(12px), 1=窄(20px,默认), 2=中(30px), 3=宽(42px)
+static int body_margin() {
+    static const int margins[4] = { 12, 20, 30, 42 };
+    return margins[constrain(g_v2.margin_mode, 0, 3)];
+}
 #define BODY_MARGIN body_margin()
 static int page_max_w()     { return SCREEN_W - 2 * body_margin(); }
 static int ui_line_h()      { return (g_ui_font.loaded() ? g_ui_font.fontHeight() : 22) + 12; }
@@ -1478,16 +1481,59 @@ static bool chapter_fail_wait(const String& err) {
     return pt.y >= 70; // 中下部=重试，顶部=返回
 }
 
-// ---------- v2 精准到段双向同步（按需短连 Wi-Fi + Pull-Before-Push 只进不退防覆盖） ----------
+// ---------- v2.3 精准到段双向同步（Unicode 字符偏移 + 全章去空格摘要匹配 + 后台非阻塞拉取） ----------
+static int utf8_char_count(const String& s, int max_bytes) {
+    int lim = min(max_bytes, (int)s.length());
+    int cnt = 0;
+    const uint8_t* p = (const uint8_t*)s.c_str();
+    for (int i = 0; i < lim; i++) {
+        if ((p[i] & 0xC0) != 0x80) cnt++;
+    }
+    return cnt;
+}
+
+static String strip_ws_for_match(const String& s) {
+    String out;
+    out.reserve(s.length());
+    for (size_t i = 0; i < s.length(); i++) {
+        uint8_t c = (uint8_t)s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        // 跳过全角空格 U+3000 (E3 80 80)
+        if (c == 0xE3 && i + 2 < s.length() && (uint8_t)s[i + 1] == 0x80 && (uint8_t)s[i + 2] == 0x80) {
+            i += 2;
+            continue;
+        }
+        out += (char)c;
+    }
+    return out;
+}
+
+static int find_cloud_chapter_idx(const weread_api::CloudProgress& cp) {
+    if (cp.chapterUid.length()) {
+        for (int i = 0; i < (int)g_chapters.size(); i++) {
+            if (g_chapters[i].chapterUid == cp.chapterUid) return i;
+        }
+    }
+    if (cp.chapterIdx > 0) {
+        for (int i = 0; i < (int)g_chapters.size(); i++) {
+            if (g_chapters[i].chapterIdx == cp.chapterIdx) return i;
+        }
+        // 兜底：若 chapterIdx 刚好是 1-based 序号且在范围内
+        if (cp.chapterIdx <= (int)g_chapters.size()) return cp.chapterIdx - 1;
+    }
+    return -1;
+}
+
+// 计算当前页起始位置在章内的 Unicode 字符偏移（与微信读书 chapterOffset 单位严格一致）
 static int calc_current_chapter_offset() {
     if (g_pages.empty() || g_page < 0 || g_page >= (int)g_pages.size()) return 0;
     Cursor c = g_pages[g_page];
     int total = 0;
     for (int i = 0; i < c.blk && i < (int)g_blocks.size(); i++) {
-        if (!g_blocks[i].is_image) total += (int)g_blocks[i].text.length();
+        if (!g_blocks[i].is_image) total += utf8_char_count(g_blocks[i].text, g_blocks[i].text.length());
     }
     if (c.blk >= 0 && c.blk < (int)g_blocks.size() && !g_blocks[c.blk].is_image) {
-        total += min(c.off, (int)g_blocks[c.blk].text.length());
+        total += utf8_char_count(g_blocks[c.blk].text, c.off);
     }
     return total;
 }
@@ -1506,30 +1552,54 @@ static String get_current_page_summary() {
     return "";
 }
 
+static String get_page_text_slice(int p) {
+    if (p < 0 || p >= (int)g_pages.size()) return "";
+    Cursor c1 = g_pages[p];
+    Cursor c2 = (p + 1 < (int)g_pages.size()) ? g_pages[p + 1] : Cursor{ (int)g_blocks.size(), 0 };
+    String out;
+    for (int b = c1.blk; b <= c2.blk && b < (int)g_blocks.size(); b++) {
+        if (g_blocks[b].is_image) continue;
+        int s = (b == c1.blk) ? c1.off : 0;
+        int e = (b == c2.blk) ? c2.off : (int)g_blocks[b].text.length();
+        if (s < e) out += g_blocks[b].text.substring(s, e);
+    }
+    return out;
+}
+
 static int find_page_for_chapter_offset(int target_off, const String& summary) {
     if (g_pages.empty()) return 0;
-    // 优先尝试用摘要在当前章精确匹配
-    String needle = summary;
-    needle.trim();
-    if (needle.length() >= 9) {
-        String key = needle.substring(0, min((int)needle.length(), 24));
-        for (int p = 0; p < (int)g_pages.size(); p++) {
-            Cursor c = g_pages[p];
-            if (c.blk < (int)g_blocks.size() && !g_blocks[c.blk].is_image) {
-                int pos = g_blocks[c.blk].text.indexOf(key, max(0, c.off - 120));
-                if (pos >= 0 && pos >= c.off - 60 && pos <= c.off + 600) return p;
+    // 1. 优先用去空格摘要在每一页真实范围内精确匹配（个人导入 TXT 的 chapterOffset 常为 0，摘要最准）
+    String clean_sm = strip_ws_for_match(summary);
+    if (clean_sm.length() >= 9) {
+        // 先试前 24 字节（约 8 个汉字），再回退 12 字节（约 4 个汉字）
+        const int try_lens[2] = { 24, 12 };
+        for (int t = 0; t < 2; t++) {
+            if ((int)clean_sm.length() < try_lens[t]) continue;
+            // 确保在 UTF-8 字符边界截断
+            int kl = try_lens[t];
+            while (kl < (int)clean_sm.length() && ((uint8_t)clean_sm[kl] & 0xC0) == 0x80) kl++;
+            String key = clean_sm.substring(0, kl);
+            for (int p = 0; p < (int)g_pages.size(); p++) {
+                String ptxt = strip_ws_for_match(get_page_text_slice(p));
+                if (ptxt.indexOf(key) >= 0) {
+                    Serial.printf("[同步] 摘要精确命中第 %d/%d 页\n", p + 1, (int)g_pages.size());
+                    return p;
+                }
             }
         }
     }
+    // 2. 回退用 Unicode 字符偏移定位
     if (target_off <= 0) return 0;
     int best_p = 0;
     for (int p = 0; p < (int)g_pages.size(); p++) {
         Cursor c = g_pages[p];
         int acc = 0;
         for (int i = 0; i < c.blk && i < (int)g_blocks.size(); i++) {
-            if (!g_blocks[i].is_image) acc += (int)g_blocks[i].text.length();
+            if (!g_blocks[i].is_image) acc += utf8_char_count(g_blocks[i].text, g_blocks[i].text.length());
         }
-        acc += c.off;
+        if (c.blk < (int)g_blocks.size() && !g_blocks[c.blk].is_image) {
+            acc += utf8_char_count(g_blocks[c.blk].text, c.off);
+        }
         if (acc <= target_off) best_p = p;
         else break;
     }
@@ -1553,6 +1623,90 @@ static bool ensure_wifi_short_connect(bool& opened_by_sync) {
     return false;
 }
 
+// 后台非阻塞云端进度拉取（开机秒开/唤醒秒醒时在后台跑，完全不卡界面操作！）
+static volatile bool g_bg_sync_running = false;
+static volatile bool g_bg_sync_ready = false;
+static bool g_bg_sync_opened_wifi = false;
+static String g_bg_sync_book;
+static weread_api::CloudProgress g_bg_sync_cp;
+
+static void bg_pull_sync_task(void*) {
+    String bid = g_bg_sync_book;
+    bool opened_wifi = false;
+    bool ok = false;
+    weread_api::CloudProgress cp;
+    if (WiFi.status() == WL_CONNECTED || ensure_wifi_short_connect(opened_wifi)) {
+        if (WR.hasValidCookie()) {
+            net_lock();
+            String err;
+            ok = weread_api::getBookProgress(bid, cp, err);
+            if (!ok) Serial.println("[后台同步] 拉取失败: " + err);
+            net_unlock();
+        }
+    }
+    g_bg_sync_opened_wifi = opened_wifi;
+    if (ok) {
+        g_bg_sync_cp = cp;
+        g_bg_sync_ready = true;
+    } else if (opened_wifi) {
+        WiFi.disconnect(true, false);
+    }
+    g_bg_sync_running = false;
+    vTaskDelete(nullptr);
+}
+
+static void start_bg_pull_sync(const String& bookId) {
+    if (!bookId.length() || g_bg_sync_running) return;
+    if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) return;
+    g_bg_sync_book = bookId;
+    g_bg_sync_ready = false;
+    g_bg_sync_running = true;
+    xTaskCreatePinnedToCore(bg_pull_sync_task, "bgsync", 10240, nullptr, 1, nullptr, 1);
+}
+
+static void apply_bg_pull_sync_if_ready() {
+    if (!g_bg_sync_ready) return;
+    g_bg_sync_ready = false;
+    weread_api::CloudProgress cp = g_bg_sync_cp;
+    bool opened_wifi = g_bg_sync_opened_wifi;
+
+    if (g_screen == SCR_READING && g_cur_book.bookId == g_bg_sync_book && !g_chapters.empty()) {
+        int cloud_ch_idx = find_cloud_chapter_idx(cp);
+        int local_off = calc_current_chapter_offset();
+        bool cloud_ahead = false;
+        if (cloud_ch_idx >= 0) {
+            if (cloud_ch_idx > g_ch_idx) cloud_ahead = true;
+            else if (cloud_ch_idx == g_ch_idx) {
+                int cloud_p = find_page_for_chapter_offset(cp.chapterOffset, cp.summary);
+                if (cloud_p > g_page || cp.chapterOffset > local_off + 60) cloud_ahead = true;
+            }
+        }
+        if (cloud_ahead) {
+            Serial.printf("[后台同步] 手机进度更靠后 (云端 ch=%d off=%d > 本地 ch=%d off=%d)，无感跟进\n",
+                          cloud_ch_idx + 1, cp.chapterOffset, g_ch_idx + 1, local_off);
+            g_cur_book.progressChapterUid = cp.chapterUid;
+            g_cur_book.progress = cp.progress;
+            g_pending_sync = false;
+            if (cloud_ch_idx != g_ch_idx) {
+                open_chapter(cloud_ch_idx, 0);
+            }
+            int target_p = find_page_for_chapter_offset(cp.chapterOffset, cp.summary);
+            if (target_p != g_page) {
+                g_page = constrain(target_p, 0, max(0, (int)g_pages.size() - 1));
+                invalidate_prerender();
+                render_page(epd_mode_t::epd_fast, true);
+            }
+            progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
+        } else {
+            Serial.printf("[后台同步] 本地已是最新 (本地 ch=%d, 云端 ch=%d)\n", g_ch_idx + 1, cloud_ch_idx + 1);
+        }
+    }
+    if (opened_wifi && g_screen == SCR_READING) {
+        Serial.println("[省电] 后台同步完毕，关闭 Wi-Fi 射频");
+        WiFi.disconnect(true, false);
+    }
+}
+
 // 双向智能同步：先查云端进度，进度只进不退绝不覆盖手机；同步完若在阅读中立即断 WiFi 省电
 static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
     if (!g_cur_book.bookId.length() || g_chapters.empty()) return;
@@ -1568,12 +1722,7 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
     weread_api::CloudProgress cp;
     String err;
     bool got_cloud = weread_api::getBookProgress(g_cur_book.bookId, cp, err);
-    int cloud_ch_idx = -1;
-    if (got_cloud && cp.chapterUid.length()) {
-        for (int i = 0; i < (int)g_chapters.size(); i++) {
-            if (g_chapters[i].chapterUid == cp.chapterUid) { cloud_ch_idx = i; break; }
-        }
-    }
+    int cloud_ch_idx = got_cloud ? find_cloud_chapter_idx(cp) : -1;
 
     int local_off = calc_current_chapter_offset();
     bool cloud_ahead = false;
@@ -1582,10 +1731,10 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
         if (cloud_ch_idx > g_ch_idx) cloud_ahead = true;
         else if (cloud_ch_idx < g_ch_idx) local_ahead = true;
         else {
-            // 同章优先结合摘要与字偏移判断页码（个人导入 TXT 的 chapterOffset 可能为 0，summary 仍精准）
+            // 同章优先结合摘要与字符偏移判断页码（个人导入 TXT 的 chapterOffset 可能为 0，summary 仍精准）
             int cloud_p = find_page_for_chapter_offset(cp.chapterOffset, cp.summary);
-            if (cloud_p > g_page || cp.chapterOffset > local_off + 180) cloud_ahead = true;
-            else if (g_page > cloud_p || local_off > cp.chapterOffset + 180) local_ahead = true;
+            if (cloud_p > g_page || cp.chapterOffset > local_off + 60) cloud_ahead = true;
+            else if (g_page > cloud_p || local_off > cp.chapterOffset + 60) local_ahead = true;
         }
     } else if (is_push) {
         local_ahead = true;
@@ -1594,7 +1743,7 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
     if (cloud_ahead) {
         // 手机比电纸书更靠后 → 绝不覆盖手机，电纸书主动跟进跳转！
         Serial.printf("[同步] 手机进度更靠后 (云端 ch=%d off=%d > 本地 ch=%d off=%d)，跳转跟进\n",
-                      cloud_ch_idx, cp.chapterOffset, g_ch_idx, local_off);
+                      cloud_ch_idx + 1, cp.chapterOffset, g_ch_idx + 1, local_off);
         g_cur_book.progressChapterUid = cp.chapterUid;
         g_cur_book.progress = cp.progress;
         g_pending_sync = false;
@@ -1651,20 +1800,21 @@ static void continue_reading() {
     int srv_ch = -1, srv_off = 0;
     String srv_sm;
     bool opened_wifi = false;
+    weread_api::CloudProgress cp;
     if (WiFi.status() == WL_CONNECTED || ensure_wifi_short_connect(opened_wifi)) {
-        weread_api::CloudProgress cp;
         String err;
         net_lock();
-        if (weread_api::getBookProgress(b.bookId, cp, err) && cp.chapterUid.length()) {
-            b.progressChapterUid = cp.chapterUid;
+        if (weread_api::getBookProgress(b.bookId, cp, err)) {
+            if (cp.chapterUid.length()) b.progressChapterUid = cp.chapterUid;
             b.progress = cp.progress;
             srv_off = cp.chapterOffset;
             srv_sm = cp.summary;
+            srv_ch = find_cloud_chapter_idx(cp);
         }
         net_unlock();
     }
 
-    if (b.progressChapterUid.length()) {
+    if (srv_ch < 0 && b.progressChapterUid.length()) {
         for (int i = 0; i < (int)g_chapters.size(); i++)
             if (g_chapters[i].chapterUid == b.progressChapterUid) { srv_ch = i; break; }
     }
@@ -1683,11 +1833,11 @@ static void continue_reading() {
     }
 
     ch_idx = constrain(ch_idx, 0, (int)g_chapters.size() - 1);
-    Serial.printf("[继续阅读] ch=%d page=%d (srv=%d off=%d loc=%d/%d)\n", ch_idx, page, srv_ch, srv_off, loc_ch, loc_page);
+    Serial.printf("[继续阅读] ch=%d page=%d (srv=%d off=%d loc=%d/%d)\n", ch_idx + 1, page + 1, srv_ch + 1, srv_off, loc_ch + 1, loc_page + 1);
     open_chapter(ch_idx, page);
 
-    // 若云端有章内偏移且比当前页更靠后，精准对齐到段/页
-    if (srv_ch == ch_idx && srv_off > 0) {
+    // 若云端有章内偏移或摘要且比当前页更靠后，精准对齐到段/页（支持个人导入 TXT chapterOffset==0 场景！）
+    if (srv_ch == ch_idx && (srv_off > 0 || srv_sm.length() > 0)) {
         int tp = find_page_for_chapter_offset(srv_off, srv_sm);
         if (tp > g_page) {
             g_page = constrain(tp, 0, max(0, (int)g_pages.size() - 1));
@@ -1890,14 +2040,14 @@ static void enter_sleep() {
         }
     }
 
-    // 4. 唤醒恢复：立刻显示原界面（秒开不等待），随后静默同步一次最新进度并断 WiFi
+    // 4. 唤醒恢复：立刻显示原界面（秒开不等待），后台异步同步进度不卡触摸
     M5.Display.wakeup();
     g_last_activity = millis();
     g_last_auto_turn_ms = millis();
     if (g_screen == SCR_READING && !g_pages.empty()) {
         invalidate_prerender();
         render_page(epd_mode_t::epd_quality, true);
-        sync_with_cloud(false, true); // 唤醒后拉一次最新进度（含短连→用完即断）
+        start_bg_pull_sync(g_cur_book.bookId); // 后台静默同步，完全不阻塞翻页
     } else {
         show_shelf();
     }
@@ -1941,7 +2091,7 @@ static bool try_restore_reading() {
     Serial.printf("[睡眠] 恢复《%s》ch=%d page=%d\n", g_cur_book.title.c_str(), c, p);
     open_chapter(c, p);
     if (g_screen == SCR_READING) {
-        sync_with_cloud(false, true); // 开机恢复阅读后立刻静默核对一次云端进度
+        start_bg_pull_sync(g_cur_book.bookId); // 开机秒开后在后台静默核对云端进度，绝不卡住屏幕操作！
     }
     return g_screen == SCR_READING;
 }
@@ -1953,13 +2103,19 @@ static void open_chapter(int ch_idx, int page) {
     ChapterEntry& ch = g_chapters[ch_idx];
     g_title = ch.title; // 提前设置：拉取进度屏要用（否则显示上一章的旧标题）
 
-    // 先查 SD 缓存，未命中再走网络（blocks 交换整体加锁：后台插图预取任务会并发读 g_blocks）
+    // 先查 SD 缓存，未命中再走网络（若当前为省电断网状态则自动短连 Wi-Fi 拉取本章，拉完即断）
     net_lock();
     bool from_cache = blocks_cache_load(b.bookId, ch.chapterUid, g_blocks);
+    bool opened_wifi_for_ch = false;
     if (from_cache) {
         Serial.printf("[缓存] 命中 %s_%s %d 块\n", b.bookId.c_str(), ch.chapterUid.c_str(), g_blocks.size());
     } else {
         screen_msg("拉取正文...", ch.title);
+        if (WiFi.status() != WL_CONNECTED) {
+            net_unlock();
+            ensure_wifi_short_connect(opened_wifi_for_ch);
+            net_lock();
+        }
         String err;
         g_stage_ui_ok = true; // 主任务拉取期间允许进度屏（后台任务的打点被禁画）
         bool ok = weread_api::getChapterBlocks(b.bookId, ch, g_blocks, err);
@@ -1972,6 +2128,7 @@ static void open_chapter(int ch_idx, int page) {
         g_stage_ui_ok = false;
         if (!ok) {
             net_unlock();
+            if (opened_wifi_for_ch) WiFi.disconnect(true, false);
             Serial.println("[错误] 正文: " + err);
             // 失败页：点按=重试，顶部=返回（详情/书架）
             if (chapter_fail_wait(err)) { open_chapter(ch_idx, page); return; }
@@ -1982,6 +2139,10 @@ static void open_chapter(int ch_idx, int page) {
         blocks_cache_save(b.bookId, ch.chapterUid, g_blocks);
     }
     net_unlock();
+    if (opened_wifi_for_ch) {
+        Serial.println("[省电] 本章拉取完成，关闭 Wi-Fi 射频");
+        WiFi.disconnect(true, false);
+    }
 
     g_ch_idx = ch_idx;
     g_title = ch.title;
@@ -1996,7 +2157,7 @@ static void open_chapter(int ch_idx, int page) {
     render_page(epd_mode_t::epd_quality, true); // 章首页全刷（顺带清残影）
     if (g_touch_q) xQueueReset(g_touch_q);      // 丢弃拉取/渲染期间的点按
     progress_save_local(b.bookId, g_ch_idx, g_page);
-    maybe_upload_progress(true);
+    // v2.3: 不再在 open_chapter 里盲目上传旧进度（防开机恢复时覆盖手机端更新的进度），所有上传均由 sync_with_cloud 只进不退控制
     // 后台预取下一章（用户翻到时秒开）；队列只保留最新目标，带 bookId 校验
     if (g_prefetch_q && g_ch_idx + 1 < (int)g_chapters.size()) {
         PrefetchJob pj;
@@ -2141,13 +2302,13 @@ static bool render_page_into(M5Canvas& dst, int page_idx, bool allow_net_img, bo
                 } else {
                     drawReadStyleTo(dst, line, BODY_MARGIN + indent, y, st, dark);
                 }
-                // v2.2: 可选每行下方浅色书格虚线（像纸质笔记本/EDC Book 格子线，看书不串行）
+                // v2.3: 1x1 纯黑/纯白点阵虚线（每 5px 一点）：视觉轻盈如浅灰笔记本底格，且任何刷新波形都绝不消失！
                 if (g_v2.show_underline && st == 0) {
                     int uy = y + (g_read_font.loaded() ? g_read_font.fontHeight() : 32) + 5;
-                    uint16_t ucol = dark ? COL_V2_DARK_TRACK : COL_V2_LIGHT_GRAY;
+                    uint16_t ucol = dark ? COL_V2_WHITE : COL_V2_BLACK;
                     int x1 = BODY_MARGIN, x2 = SCREEN_W - BODY_MARGIN;
-                    for (int ux = x1; ux < x2; ux += 6) {
-                        dst.drawFastHLine(ux, uy, 2, ucol);
+                    for (int ux = x1; ux < x2; ux += 5) {
+                        dst.drawPixel(ux, uy, ucol);
                     }
                 }
                 y += blh;
@@ -2291,8 +2452,8 @@ static void turn_page(int delta) {
     g_pending_sync = true; // 记为本地新进度，退出/休眠时统一短连推云端（翻页过程 0 联网）
 
     bool do_full = (g_fast_count % max(4, g_v2.full_refresh_every) == 0);
-    // v2.2: 用 epd_text 抗锯齿文字专用波形：平滑无锯齿 + 干净擦净上一页无残影！
-    epd_mode_t mode = do_full ? epd_mode_t::epd_quality : epd_mode_t::epd_text;
+    // v2.3: 用 epd_fast 单次快刷（绝不闪两下、翻页提速一倍且清净无残影），每 N 页自动全刷一次
+    epd_mode_t mode = do_full ? epd_mode_t::epd_quality : epd_mode_t::epd_fast;
 
     unsigned long t0 = millis();
     // 命中 PSRAM 预渲染缓存：直接 0ms 推屏！
@@ -2350,9 +2511,9 @@ static void render_settings() {
     drawUIBold("排版与显示", 28, y);
     y += 38;
     canvas.drawRoundRect(24, y, SCREEN_W - 48, 260, 14, COL_V2_BLACK);
-    drawUI("行宽（边距）", 42, y + 16);
-    static const char* M_OPTS[3] = { "宽", "中", "窄" };
-    draw_seg_pills_v2(256, y + 12, M_OPTS, 3, g_v2.margin_mode, 76, 10);
+    drawUI("左右边距", 42, y + 16);
+    static const char* M_OPTS[4] = { "极窄", "窄", "中", "宽" };
+    draw_seg_pills_v2(204, y + 12, M_OPTS, 4, constrain(g_v2.margin_mode, 0, 3), 70, 8);
     canvas.drawFastHLine(42, y + 64, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
     drawUI("行下浅色虚线", 42, y + 80);
@@ -2404,7 +2565,7 @@ static void render_settings() {
     String tip = "字体与行距可在菜单「版式」中实时调整";
     drawUI(tip, (SCREEN_W - textWidthUI(tip)) / 2, SCREEN_H - 44);
 
-    epd_flush(epd_mode_t::epd_text);
+    epd_flush(epd_mode_t::epd_fast);
     if (g_touch_q) xQueueReset(g_touch_q);
 }
 
@@ -2419,8 +2580,8 @@ static void handle_settings_touch(int x, int y) {
     bool changed = false;
     bool need_repaginate = false;
     // 分组 1: y = 114 .. 374
-    if (y >= 114 && y < 178 && x >= 240) {
-        g_v2.margin_mode = constrain((x - 256) / 86, 0, 2);
+    if (y >= 114 && y < 178 && x >= 196) {
+        g_v2.margin_mode = constrain((x - 204) / 78, 0, 3);
         changed = true; need_repaginate = true;
     } else if (y >= 178 && y < 242) {
         g_v2.show_underline = !g_v2.show_underline;
@@ -3103,6 +3264,17 @@ void setup() {
     }
     show_splash(); // 恢复微信读书开机 Logo 首屏（仅刷这一次，不连刷中间状态，拒绝大白屏与狂闪）
 
+    // v2.3 极速秒开：若上次正在看书且 SD 已有目录与当前章缓存，立刻秒进阅读页，把 Wi-Fi 与进度同步放到后台跑（不卡屏幕操作！）
+    if (storage_sd_ok() && WR.wifi_ssid.length() > 0 && SD.exists("/weread/state.json")) {
+        shelf_load_offline();
+        if (try_restore_reading()) {
+            Serial.println("[秒开] 已从本地缓存瞬间恢复阅读，云端进度将在后台静默同步");
+            if (g_touch_q) xQueueReset(g_touch_q);
+            g_last_activity = millis();
+            return;
+        }
+    }
+
     // ---- WiFi 配置检查：只判 WiFi 是否配置（未登录走后面的扫码流程，不该回配网） ----
     bool have_cfg = WR.wifi_ssid.length() > 0;
     if (!have_cfg) {
@@ -3201,6 +3373,9 @@ void setup() {
 }
 
 void loop() {
+    // v2.3: 后台同步结果到位后，无感跟进手机最新进度并关闭 Wi-Fi 省电
+    apply_bg_pull_sync_if_ready();
+
     // 触摸事件（由 touch_task 高频采集，翻页渲染/刷新期间也不丢）
     TouchPoint pt;
     if (g_touch_q && xQueueReceive(g_touch_q, &pt, 0)) {

@@ -858,20 +858,33 @@ static String web_app_id() {
 }
 
 bool getBookProgress(const String& bookId, CloudProgress& out, String& err) {
-    HttpResponse r = WR.get(String(WEREAD_HOST_WEB) + "/web/book/getProgress?bookId=" + bookId);
-    if (!r.ok()) { err = "getProgress HTTP " + String(r.status); return false; }
-    JsonDocument doc;
-    if (deserializeJson(doc, r.data(), r.length())) { err = "getProgress JSON 解析失败"; return false; }
-    JsonObject bk = doc["book"].is<JsonObject>() ? doc["book"].as<JsonObject>() : doc.as<JsonObject>();
-    if (bk["chapterUid"].is<const char*>()) out.chapterUid = bk["chapterUid"].as<const char*>();
-    else if (bk["chapterUid"].is<long>()) out.chapterUid = String(bk["chapterUid"].as<long>());
-    else out.chapterUid = "";
-    out.chapterIdx = bk["chapterIdx"] | 0;
-    out.chapterOffset = bk["chapterOffset"] | 0;
-    out.progress = bk["progress"] | 0;
-    out.summary = bk["summary"] | "";
-    out.updateTime = bk["updateTime"] | 0L;
-    return out.chapterUid.length() > 0 || out.progress > 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        HttpResponse r = WR.get(String(WEREAD_HOST_WEB) + "/web/book/getProgress?bookId=" + bookId);
+        if (!r.ok()) { err = "getProgress HTTP " + String(r.status); return false; }
+        JsonDocument doc;
+        if (deserializeJson(doc, r.data(), r.length())) { err = "getProgress JSON 解析失败"; return false; }
+        int ec = doc["errcode"] | doc["errCode"] | 0;
+        if (ec == -2012) {
+            if (attempt == 0 && WR.tryRenew()) {
+                Serial.println("[同步-API] getProgress -2012，续期后重试");
+                continue;
+            }
+            err = "getProgress cookie 过期(-2012)";
+            return false;
+        }
+        JsonObject bk = doc["book"].is<JsonObject>() ? doc["book"].as<JsonObject>() : doc.as<JsonObject>();
+        if (!bk["chapterUid"].isNull()) out.chapterUid = bk["chapterUid"].as<String>();
+        else out.chapterUid = "";
+        out.chapterIdx = bk["chapterIdx"] | 0;
+        out.chapterOffset = bk["chapterOffset"] | 0;
+        out.progress = bk["progress"] | 0;
+        out.summary = bk["summary"] | "";
+        out.updateTime = bk["updateTime"] | 0L;
+        Serial.printf("[同步-API] getProgress: chUid=%s chIdx=%d off=%d pct=%d sm=%.48s\n",
+                      out.chapterUid.c_str(), out.chapterIdx, out.chapterOffset, out.progress, out.summary.c_str());
+        return out.chapterUid.length() > 0 || out.chapterIdx > 0 || out.progress > 0;
+    }
+    return false;
 }
 
 static String json_escape(const String& s) {
