@@ -185,7 +185,7 @@ static int drawTextToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
     }
     // v2.11 梦大同款零残影秘诀：无闪模式(epd_fastest)为1-bit驱动，必须输出纯黑/纯白二值墨水，
     // 消除中间灰阶像素，翻页时每个像素才能获得满幅擦除电压，彻底抑制上一页虚影！
-    bool binary_1bit = (g_v2.refresh_mode == 0) && (fg_g == 0 || fg_g == 255);
+    bool binary_1bit = (g_v2.refresh_mode <= 1) && (fg_g == 0 || fg_g == 255);
     static const uint8_t INK_CURVE[16] = { 0, 0, 0, 1, 2, 4, 6, 8, 10, 12, 13, 14, 15, 15, 15, 15 };
     uint16_t lut[16];
     uint16_t solid_fg = gray565(fg_g);
@@ -269,7 +269,7 @@ static int drawTextJustifiedToCanvas(M5Canvas& dst, EdcFont& font, const String&
     int extra = target_w - raw_w;
     if (extra < 2 || extra > 48) return drawTextToCanvas(dst, font, utf8, x, y, 1, fg_g, bg_g, bold);
 
-    bool binary_1bit = (g_v2.refresh_mode == 0) && (fg_g == 0 || fg_g == 255);
+    bool binary_1bit = (g_v2.refresh_mode <= 1) && (fg_g == 0 || fg_g == 255);
     static const uint8_t INK_CURVE[16] = { 0, 0, 0, 1, 2, 4, 6, 8, 10, 12, 13, 14, 15, 15, 15, 15 };
     uint16_t lut[16];
     uint16_t solid_fg = gray565(fg_g);
@@ -2771,6 +2771,7 @@ static void turn_page(int delta) {
         M5.Display.setEpdMode(mode);
         while (M5.Display.displayBusy()) delay(1);
         next_canvas.pushSprite(0, 0);
+        if (do_full) M5.Display.waitDisplay();
         unsigned long t1 = millis();
         progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         prerender_next_page();
@@ -2836,8 +2837,8 @@ static void render_settings() {
     canvas.drawFastHLine(42, y + 240, SCREEN_W - 84, COL_V2_LIGHT_GRAY);
 
     drawUI("全刷间隔", 42, y + 254);
-    static const char* FR_OPTS[4] = { "10", "20", "30", "关" };
-    int fr_idx = (g_v2.full_refresh_every == 10) ? 0 : (g_v2.full_refresh_every == 30) ? 2 : (g_v2.full_refresh_every == 0) ? 3 : 1;
+    static const char* FR_OPTS[4] = { "5", "8", "12", "20" };
+    int fr_idx = (g_v2.full_refresh_every == 5) ? 0 : (g_v2.full_refresh_every == 12) ? 2 : (g_v2.full_refresh_every == 20) ? 3 : 1;
     draw_seg_pills_v2(204, y + 250, FR_OPTS, 4, fr_idx, 70, 8);
 
     // 分组 2：交互与握持（左右手/自动翻页/180°倒握）
@@ -2905,7 +2906,7 @@ static void handle_settings_touch(int x, int y) {
         changed = true;
     } else if (y >= 346 && y <= 406 && x >= 196) {
         int idx = constrain((x - 204) / 78, 0, 3);
-        const int vals[4] = { 10, 20, 30, 0 };
+        const int vals[4] = { 5, 8, 12, 20 };
         g_v2.full_refresh_every = vals[idx];
         changed = true;
     }

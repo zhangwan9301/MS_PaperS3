@@ -17,10 +17,10 @@ void v2_settings_load() {
     JsonDocument doc;
     if (!deserializeJson(doc, f)) {
         g_v2.dark_mode = doc["dark_mode"] | false;
-        g_v2.full_refresh_every = doc["full_refresh_every"] | 20;
-        if (g_v2.full_refresh_every != 10 && g_v2.full_refresh_every != 20 &&
-            g_v2.full_refresh_every != 30 && g_v2.full_refresh_every != 0) {
-            g_v2.full_refresh_every = 20;
+        g_v2.full_refresh_every = doc["full_refresh_every"] | 8;
+        if (g_v2.full_refresh_every != 5 && g_v2.full_refresh_every != 8 &&
+            g_v2.full_refresh_every != 12 && g_v2.full_refresh_every != 20) {
+            g_v2.full_refresh_every = 8;
         }
         g_v2.left_hand_mode = doc["left_hand_mode"] | false;
         g_v2.auto_turn_sec = doc["auto_turn_sec"] | 0;
@@ -39,8 +39,8 @@ void v2_settings_load() {
             g_v2.font_size_px != 38 && g_v2.font_size_px != 44) {
             g_v2.font_size_px = 34;
         }
-        g_v2.refresh_mode = doc["refresh_mode"] | 0;
-        if (g_v2.refresh_mode < 0 || g_v2.refresh_mode > 3) g_v2.refresh_mode = 0;
+        g_v2.refresh_mode = doc["refresh_mode"] | 1;
+        if (g_v2.refresh_mode < 0 || g_v2.refresh_mode > 3) g_v2.refresh_mode = 1;
         g_v2.poweroff_img_idx = doc["poweroff_img_idx"] | 0;
         if (g_v2.poweroff_img_idx < 0) g_v2.poweroff_img_idx = 0;
         g_v2.poweroff_img_idx = doc["poweroff_img_idx"] | 0;

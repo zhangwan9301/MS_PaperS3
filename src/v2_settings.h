@@ -3,7 +3,7 @@
 
 struct SettingsV2 {
     bool dark_mode = false;          // 功能3: 深色模式（黑底白字）
-    int  full_refresh_every = 20;    // 功能4: 全刷间隔 (10 / 20 / 30 / 0=关)
+    int  full_refresh_every = 8;     // 功能4: 全刷间隔 (5 / 8 / 12 / 20)，防止多页残影叠加
     bool left_hand_mode = false;     // 功能5: 左手翻页模式（false=右手, true=左手）
     int  auto_turn_sec = 0;          // 功能6: 自动翻页间隔秒数 (0=关 / 6 / 10 / 15)
     bool auto_rotate_180 = true;     // 功能7: 180° 倒握自动旋转
@@ -12,7 +12,7 @@ struct SettingsV2 {
     int  margin_mode = 1;            // v2.3: 左右边距 (0=极窄12px, 1=窄20px, 2=中30px, 3=宽42px)
     bool show_underline = true;      // v2.2: 每行文字下方浅色虚线（书格辅助线）
     int  font_size_px = 34;          // v2.7: 统一正文字号 (26 / 30 / 34 / 38 / 44)，与字体解耦
-    int  refresh_mode = 0;           // v2.10: 刷新质量 (0=无闪epd_fastest梦大同款, 1=快刷epd_fast, 2=清晰epd_text, 3=印刷epd_quality)
+    int  refresh_mode = 1;           // v2.14: 刷新质量 (0=无闪epd_fastest, 1=快刷epd_fast+1bit默认不叠残影, 2=清晰epd_text, 3=印刷epd_quality)
     int  poweroff_img_idx = 0;       // v2.9: 关机轮播壁纸索引（持久化到 SD，每次关机自动切下一张）
 };
 
