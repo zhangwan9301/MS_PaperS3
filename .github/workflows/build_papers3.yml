@@ -145,6 +145,8 @@ jobs:
             exit 1
           fi
 
+          pio run -e PaperS3 -t buildfs
+
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -153,4 +155,5 @@ jobs:
             .pio/build/PaperS3/bootloader.bin
             .pio/build/PaperS3/partitions.bin
             .pio/build/PaperS3/firmware.bin
+            .pio/build/PaperS3/spiffs.bin
             data/sync_config.example.json
