@@ -1,0 +1,3384 @@
+// main.cpp — PaperS3 微信读书阅读器
+// 流程：初始化 → WiFi(无配置/失败进配网门户) → 拉书架(cookie 过期进扫码登录) → 书架(封面,最近阅读排序)
+//       → 书籍详情(封面/简介/热门评论/继续阅读/下载整本) → 图文混排正文
+// 交互：阅读页 左半=上页 右半=下页 顶部=回书架；书架 点行=详情 底部=翻页 右上=字体/WiFi/登录；详情/字体页 顶部=返回
+// 刷新：翻页 epd_fast 异步推送（不等波形），每 8 次翻页一次 epd_quality 全刷清残影
+// 触摸：独立 10ms 高频任务采集，主循环只消费事件
+// 存储：配置/进度/章节缓存均存 SD /weread/（配置 SPIFFS 回退）；封面插图缓存 /weread/img/
+#include <M5Unified.h>
+#include <WiFi.h>
+#include <SPIFFS.h>
+#include <SD.h>
+#include <SPI.h>
+#include <ArduinoJson.h>
+#include <algorithm>
+#include <time.h>
+#include <mbedtls/platform.h>
+#include <esp_heap_caps.h>
+#include <nvs_flash.h>
+#include "config.h"
+#include "storage.h"
+#include "weread_client.h"
+#include "weread_api.h"
+#include "edcbook_font.h"
+#include "img_render.h"
+#include "boot_logo.h"
+#include "provision.h"
+#include "weread_login.h"
+#include "network_diag.h"
+#include "v2_settings.h"
+#include "ble_pager.h"
+#include <esp_sleep.h>
+// qrcodegen 的枚举 Ecc::LOW/HIGH 与 Arduino 的 LOW/HIGH 宏冲突，包含前先 undef
+#undef LOW
+#undef HIGH
+#include "qrcodegen.hpp"
+
+static M5Canvas canvas(&M5.Display);
+static M5Canvas next_canvas(&M5.Display); // 8MB PSRAM 下一页预渲染画布
+static bool g_next_canvas_ok = false;
+static bool g_prerender_valid = false;
+static int  g_prerender_ch = -1;
+static int  g_prerender_page = -1;
+static bool g_prerender_dark = false;
+static String g_prerender_book;
+
+static std::vector<BookEntry> g_shelf;
+static std::vector<ChapterEntry> g_chapters;
+static String g_format; // epub / txt
+static BookEntry g_cur_book; // 当前书（开书时从书架复制；快速恢复时从 state.json 重建，不依赖书架已加载）
+
+// ---------- 阅读器状态 ----------
+enum Screen { SCR_SHELF, SCR_BOOK, SCR_READING, SCR_FONT, SCR_TOC, SCR_SETTINGS };
+static Screen g_screen = SCR_SHELF;
+static bool g_reader_menu_open = false;      // v2: 沉浸阅读页底部快捷菜单开关
+static unsigned long g_last_auto_turn_ms = 0; // v2: 自动翻页计时
+static int  g_cur_rotation = 0;              // v2: 当前屏幕方向 (0=正握, 2=180°倒握)
+static bool g_pending_sync = false;          // v2: 离线翻页脏标记，有网时补推
+static unsigned long g_center_tap_ms = 0;    // v2: 双击中间休眠计时
+static bool g_center_tap_pending = false;    // v2: 等待区分单击(呼菜单)与双击(休眠)
+static int g_shelf_page = 0;          // 书架当前页
+static int g_book_idx = -1;           // 当前书（g_shelf 下标）
+static int g_ch_idx = 0;              // 当前章（g_chapters 下标）
+static String g_title;                // 当前章标题
+static std::vector<ContentBlock> g_blocks; // 当前章图文块
+struct Cursor { int blk; int off; };  // 分页游标：第 blk 块的 off 字节处
+static std::vector<Cursor> g_pages;   // 每页起始游标
+static int g_page = 0;                // 当前页
+static int g_fast_count = 0;          // 快刷计数（每 N 次插一次全刷）
+#define FULL_REFRESH_EVERY 8          // 每 N 次快刷做一次 quality 全刷清残影
+#define SHELF_PER_PAGE 5              // 书架每页本数（封面行布局）
+static unsigned long g_last_progsave_ms = 0; // 进度本地保存节流
+static unsigned long g_last_activity = 0;    // 最后操作时间（闲置自动休眠用）
+#define AUTO_SLEEP_MS (5UL * 60 * 1000)      // 闲置 5 分钟自动休眠
+#define UI_FONT_PATH "/font/霞鹜文楷_大.bin" // 界面/菜单固定字体（霞鹜文楷）
+static EdcFont g_ui_font;                    // UI 字体（固定，保证菜单永远可显示）
+static EdcFont g_read_font;                  // 正文字体（阅读页内可切换，只影响正文）
+static String g_read_font_path = UI_FONT_PATH; // 当前正文字体路径（字体选择页打勾用）
+static volatile bool g_stage_ui_ok = false;    // 主任务拉取时允许画进度屏（防后台任务并发画屏）
+
+// 前置声明（定义在后面的函数）
+static void paginate_current();
+static void render_page(epd_mode_t mode, bool wait);
+static void shelf_relogin();
+static void sort_shelf_recent();
+static bool book_img_off(const String& bookId);
+static String resolve_img(const String& ref);
+static bool blocks_cache_exists(const String& bookId, const String& chapterUid);
+static void blocks_cache_save(const String& bookId, const String& chapterUid, const std::vector<ContentBlock>& blocks);
+static void render_settings();
+static void handle_settings_touch(int x, int y);
+static void invalidate_prerender() { g_prerender_valid = false; }
+static void sync_with_cloud(bool is_push, bool allow_wifi_connect = true);
+
+// ---------- 触摸事件队列（touch_task → loop，支持点击 + 水平滑动翻页） ----------
+struct TouchPoint { int16_t x, y, dx, dy; bool is_swipe; };
+static QueueHandle_t g_touch_q = nullptr;
+
+// 触摸采集任务：10ms 高频采集，区分短按与水平滑动（|dx|>=45）
+static void touch_task(void*) {
+    bool pressing = false;
+    int16_t sx = 0, sy = 0, lx = 0, ly = 0;
+    unsigned long last_evt_ms = 0;
+    while (true) {
+        M5.update();
+        if (M5.Touch.isEnabled()) {
+            auto& t = M5.Touch.getDetail();
+            if (t.wasPressed()) {
+                pressing = true;
+                sx = lx = t.x;
+                sy = ly = t.y;
+            } else if (pressing && t.isPressed()) {
+                lx = t.x;
+                ly = t.y;
+            } else if (pressing && t.wasReleased()) {
+                pressing = false;
+                unsigned long now = millis();
+                if (now - last_evt_ms > 55) { // FT3267 55ms 去抖
+                    last_evt_ms = now;
+                    int16_t dx = lx - sx;
+                    int16_t dy = ly - sy;
+                    bool swipe = (abs(dx) >= 45 && abs(dx) > abs(dy));
+                    TouchPoint pt{ sx, sy, dx, dy, swipe };
+                    xQueueSend(g_touch_q, &pt, 0);
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+// 等待一次点按，超时返回 false（进入前丢弃旧事件）
+static bool wait_tap(unsigned long timeout_ms) {
+    if (!g_touch_q) { delay(timeout_ms); return false; }
+    xQueueReset(g_touch_q);
+    TouchPoint pt;
+    return xQueueReceive(g_touch_q, &pt, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+}
+
+// ---------- 屏幕辅助 ----------
+// EPD 阻塞刷新：setEpdMode 必须在 pushSprite 之前（写入时按模式抖动位深），pushSprite 自动触发异步刷新
+static void epd_flush(epd_mode_t mode) {
+    M5.Display.setEpdMode(mode);
+    unsigned long t0 = millis();
+    canvas.pushSprite(0, 0);
+    M5.Display.waitDisplay(); // 等波形物理播放完
+    Serial.printf("[刷新] mode=%d 耗时 %lu ms\n", (int)mode, millis() - t0);
+}
+
+// EPD 非阻塞刷新：推送后立即返回，波形由后台任务播放 —— 翻页用，点按不会被刷新阻塞/丢弃
+static void epd_flush_async(epd_mode_t mode) {
+    M5.Display.setEpdMode(mode);
+    unsigned long t0 = millis();
+    while (M5.Display.displayBusy()) delay(1); // 仅更新队列满才等（极端连翻）
+    canvas.pushSprite(0, 0);
+    Serial.printf("[刷新-异步] mode=%d 推送耗时 %lu ms\n", (int)mode, millis() - t0);
+}
+
+// ---------- v2 墨水屏 4 阶极简灰阶常量 (RGB565) ----------
+static inline uint16_t gray565(uint8_t g) {
+    return ((uint16_t)(g & 0xF8) << 8) | ((uint16_t)(g & 0xFC) << 3) | (g >> 3);
+}
+static const uint16_t COL_V2_BLACK      = 0x0000; // #000000 纯黑主墨
+static const uint16_t COL_V2_WHITE      = 0xFFFF; // #FFFFFF 纸白
+static const uint16_t COL_V2_DARK_GRAY  = 0x5AEB; // ~#5A5A5A 次级信息（作者/进度/时间）
+static const uint16_t COL_V2_MID_GRAY   = 0x9492; // ~#949494 辅助标签/章节名
+static const uint16_t COL_V2_LIGHT_GRAY = 0xD69A; // ~#D6D6D6 细分割线/进度条底轨
+static const uint16_t COL_V2_SOFT_BG    = 0xF79E; // ~#F4F4F4 极浅卡片底色
+static const uint16_t COL_V2_DARK_SUB   = 0xAD55; // ~#AAAAAA 深色模式次级文字
+static const uint16_t COL_V2_DARK_TRACK = 0x4208; // ~#424242 深色模式进度条底轨
+
+// 高性能批量像素字形绘制：startWrite + 16阶预计算LUT + 支持任意前景色/深色反白 + 支持任意画布
+static int drawTextToCanvas(M5Canvas& dst, EdcFont& font, const String& utf8,
+                            int x, int y, int scale, uint8_t fg_g, uint8_t bg_g, bool bold) {
+    if (!font.loaded()) {
+        dst.setTextColor(gray565(fg_g), gray565(bg_g));
+        dst.drawString(utf8, x, y);
+        return x + utf8.length() * 12;
+    }
+    // 预计算 16 阶 alpha 混合查找表（0=纯前景, 15=透明背景）
+    uint16_t lut[16];
+    for (int i = 0; i < 15; i++) {
+        int out = ((int)bg_g * i + (int)fg_g * (15 - i)) / 15;
+        lut[i] = gray565((uint8_t)out);
+    }
+
+    const uint8_t* p = (const uint8_t*)utf8.c_str();
+    int cx = x;
+    std::vector<uint8_t> pix;
+    int passes = bold ? 2 : 1;
+
+    dst.startWrite();
+    while (*p) {
+        uint32_t cp = EdcFont::nextCodepoint(p);
+        if (cp == 0) break;
+        int idx = font.findGlyph((uint16_t)cp);
+        if (idx < 0) { cx += font.fontHeight() / 2 * scale; continue; }
+        int w, h, xo, yo, adv;
+        if (!font.decodeGlyph(idx, pix, w, h, xo, yo, adv)) {
+            cx += (adv > 0 ? adv : font.fontHeight() / 2) * scale;
+            continue;
+        }
+        for (int pass = 0; pass < passes; pass++) {
+            int bx = cx + xo * scale + pass;
+            int by = y + yo * scale;
+            if (scale == 1) {
+                for (int row = 0; row < h; row++) {
+                    int py = by + row;
+                    if ((unsigned)py >= (unsigned)SCREEN_H) continue;
+                    const uint8_t* rp = pix.data() + row * w;
+                    for (int col = 0; col < w; col++) {
+                        uint8_t g = rp[col];
+                        if (g >= 15) continue;
+                        int px = bx + col;
+                        if ((unsigned)px < (unsigned)SCREEN_W) {
+                            dst.writePixel(px, py, lut[g]);
+                        }
+                    }
+                }
+            } else {
+                for (int row = 0; row < h; row++) {
+                    const uint8_t* rp = pix.data() + row * w;
+                    for (int col = 0; col < w; col++) {
+                        uint8_t g = rp[col];
+                        if (g >= 15) continue;
+                        dst.writeFillRect(bx + col * scale, by + row * scale, scale, scale, lut[g]);
+                    }
+                }
+            }
+        }
+        cx += (adv > 0 ? adv : w) * scale;
+    }
+    dst.endWrite();
+    return cx;
+}
+
+static int drawTextFontScaled(EdcFont& font, const String& utf8, int x, int y, int scale) {
+    return drawTextToCanvas(canvas, font, utf8, x, y, scale, 0, 255, false);
+}
+
+static int drawTextFont(EdcFont& font, const String& utf8, int x, int y) {
+    return drawTextToCanvas(canvas, font, utf8, x, y, 1, 0, 255, false);
+}
+
+// 仿粗体：x+1 二次绘制
+static int drawTextFontEx(EdcFont& font, const String& utf8, int x, int y, int scale, bool bold) {
+    return drawTextToCanvas(canvas, font, utf8, x, y, scale, 0, 255, bold);
+}
+
+// UI 字体便捷封装（支持纯黑、中灰、浅灰、黑底白字）
+static int drawUI(const String& s, int x, int y) { return drawTextToCanvas(canvas, g_ui_font, s, x, y, 1, 0, 255, false); }
+static int drawUIBold(const String& s, int x, int y) { return drawTextToCanvas(canvas, g_ui_font, s, x, y, 1, 0, 255, true); }
+static int drawUIGray(const String& s, int x, int y, uint8_t fg = 95, uint8_t bg = 255, bool bold = false) {
+    return drawTextToCanvas(canvas, g_ui_font, s, x, y, 1, fg, bg, bold);
+}
+static int drawUIWhiteOnBlack(const String& s, int x, int y, bool bold = false) {
+    return drawTextToCanvas(canvas, g_ui_font, s, x, y, 1, 255, 0, bold);
+}
+static int drawRead(const String& s, int x, int y) { return drawTextToCanvas(canvas, g_read_font, s, x, y, 1, 0, 255, false); }
+static int drawReadStyleTo(M5Canvas& dst, const String& s, int x, int y, uint8_t style, bool dark) {
+    uint8_t fg = dark ? 255 : 0;
+    uint8_t bg = dark ? 0 : 255;
+    if (style == 1) return drawTextToCanvas(dst, g_read_font, s, x, y, 2, fg, bg, true);
+    if (style >= 2 && style <= 4) return drawTextToCanvas(dst, g_read_font, s, x, y, 1, fg, bg, true);
+    return drawTextToCanvas(dst, g_read_font, s, x, y, 1, fg, bg, false);
+}
+static int drawReadStyle(const String& s, int x, int y, uint8_t style) {
+    return drawReadStyleTo(canvas, s, x, y, style, g_v2.dark_mode);
+}
+
+// 测量文本宽度
+static int textWidthFont(EdcFont& font, const String& utf8) {
+    if (!font.loaded()) return utf8.length() * 8;
+    return font.textWidth(utf8);
+}
+static int textWidthUI(const String& s)   { return textWidthFont(g_ui_font, s); }
+static int textWidthRead(const String& s) { return textWidthFont(g_read_font, s); }
+
+// 按像素宽度截断字符串（超宽加 …）
+static String truncate_px(const String& s, int max_w) {
+    if (textWidthUI(s) <= max_w) return s;
+    String out;
+    const uint8_t* p = (const uint8_t*)s.c_str();
+    while (*p) {
+        const uint8_t* q = p;
+        uint32_t cp = EdcFont::nextCodepoint(p);
+        if (cp == 0) break;
+        String ch((const char*)q, (unsigned int)(p - q));
+        if (textWidthUI(out + ch + "…") > max_w) break;
+        out += ch;
+    }
+    return out + "…";
+}
+
+// ---------- v2 通用极简墨水屏控件 ----------
+static void draw_v2_switch(M5Canvas& dst, int x, int y, bool on) {
+    if (on) {
+        dst.fillRoundRect(x, y, 56, 28, 14, COL_V2_BLACK);
+        dst.fillCircle(x + 42, y + 14, 11, COL_V2_WHITE);
+    } else {
+        dst.fillRoundRect(x, y, 56, 28, 14, COL_V2_WHITE);
+        dst.drawRoundRect(x, y, 56, 28, 14, COL_V2_MID_GRAY);
+        dst.drawRoundRect(x + 1, y + 1, 54, 26, 13, COL_V2_MID_GRAY);
+        dst.fillCircle(x + 14, y + 14, 10, COL_V2_MID_GRAY);
+    }
+}
+
+static void draw_v2_book_placeholder(M5Canvas& dst, int x, int y, int w, int h, const String& title) {
+    dst.fillRoundRect(x, y, w, h, 8, COL_V2_SOFT_BG);
+    dst.drawRoundRect(x, y, w, h, 8, COL_V2_MID_GRAY);
+    dst.drawFastVLine(x + 12, y + 2, h - 4, COL_V2_LIGHT_GRAY);
+    dst.drawFastVLine(x + 13, y + 2, h - 4, COL_V2_LIGHT_GRAY);
+    // 取前 2~4 个 UTF-8 字符居中绘制
+    std::vector<String> chars;
+    const uint8_t* p = (const uint8_t*)title.c_str();
+    while (*p && chars.size() < 4) {
+        const uint8_t* q = p;
+        EdcFont::nextCodepoint(p);
+        chars.push_back(String((const char*)q, (unsigned int)(p - q)));
+    }
+    int fh = g_ui_font.loaded() ? g_ui_font.fontHeight() : 30;
+    if (chars.size() <= 2) {
+        String s; for (auto& c : chars) s += c;
+        int tw = textWidthUI(s);
+        drawTextToCanvas(dst, g_ui_font, s, x + 12 + max(0, (w - 12 - tw) / 2), y + (h - fh) / 2, 1, 95, 242, true);
+    } else {
+        String l1 = chars[0] + chars[1];
+        String l2 = chars[2] + (chars.size() > 3 ? chars[3] : "");
+        int w1 = textWidthUI(l1), w2 = textWidthUI(l2);
+        drawTextToCanvas(dst, g_ui_font, l1, x + 12 + max(0, (w - 12 - w1) / 2), y + h / 2 - fh - 2, 1, 95, 242, true);
+        drawTextToCanvas(dst, g_ui_font, l2, x + 12 + max(0, (w - 12 - w2) / 2), y + h / 2 + 2, 1, 95, 242, true);
+    }
+}
+
+// 精致状态栏（支持任意画布 & 深色模式）：蓝牙微标 + Wi-Fi + 电量数字 + 圆角电池
+static int draw_status_icons_to(M5Canvas& dst, int y = 14, bool dark = false) {
+    uint16_t col = dark ? COL_V2_DARK_SUB : COL_V2_DARK_GRAY;
+    uint8_t fg_g = dark ? 170 : 95;
+    uint8_t bg_g = dark ? 0 : 255;
+
+    // 电池图标
+    int bx = SCREEN_W - 60, by = y + 6;
+    dst.drawRoundRect(bx, by, 34, 18, 3, col);
+    dst.fillRect(bx + 34, by + 5, 3, 8, col);
+    int pct = M5.Power.getBatteryLevel();
+    if (pct < 0) pct = 0;
+    int fill_w = max(2, 28 * pct / 100);
+    dst.fillRect(bx + 3, by + 3, fill_w, 12, col);
+
+    // 电量百分比文字
+    String ptxt = String(pct) + "%";
+    int pw = textWidthUI(ptxt);
+    int px = bx - pw - 8;
+    drawTextToCanvas(dst, g_ui_font, ptxt, px, y - 2, 1, fg_g, bg_g, false);
+
+    // Wi-Fi 图标
+    int wx = px - 30;
+    if (WiFi.status() == WL_CONNECTED) {
+        int cx = wx + 12, cy = y + 22;
+        dst.fillCircle(cx, cy, 2, col);
+        for (int r = 7; r <= 13; r += 6) {
+            for (int a = -50; a <= 50; a += 12) {
+                float rad = a * PI / 180.0f;
+                dst.fillCircle(cx + (int)(r * sin(rad)), cy - (int)(r * cos(rad)), 1, col);
+            }
+        }
+    } else {
+        dst.drawLine(wx + 4, y + 8, wx + 20, y + 22, col);
+        dst.drawLine(wx + 20, y + 8, wx + 4, y + 22, col);
+    }
+
+    // 蓝牙翻页器微标（开启时显示）
+    int left_x = wx;
+    if (g_v2.ble_pager_enabled) {
+        int lx = wx - 20, ly = y + 6;
+        dst.drawFastVLine(lx + 6, ly, 18, col);
+        dst.drawLine(lx + 6, ly, lx + 12, ly + 5, col);
+        dst.drawLine(lx + 12, ly + 5, lx + 2, ly + 13, col);
+        dst.drawLine(lx + 2, ly + 5, lx + 12, ly + 13, col);
+        dst.drawLine(lx + 12, ly + 13, lx + 6, ly + 18, col);
+        left_x = lx;
+    }
+    return left_x;
+}
+
+static int draw_status_icons(int y = 14) {
+    return draw_status_icons_to(canvas, y, false);
+}
+
+static void screen_msg(const String& line1, const String& line2 = "", const String& line3 = "") {
+    canvas.fillSprite(TFT_WHITE);
+    if (g_ui_font.loaded()) { // 中文字体已加载：用 UI 字体画（内置字体没有中文）
+        drawUI(line1, 24, 60);
+        if (line2.length()) drawUI(line2, 24, 150);
+        if (line3.length()) drawUI(line3, 24, 240);
+    } else {
+        canvas.setTextColor(TFT_BLACK, TFT_WHITE);
+        canvas.setTextDatum(TL_DATUM);
+        canvas.setTextSize(2);
+        canvas.drawString(line1, 20, 30);
+        canvas.drawString(line2, 20, 70);
+        canvas.drawString(line3, 20, 110);
+    }
+    epd_flush(epd_mode_t::epd_quality);
+}
+
+// 开机首屏：微信读书图标 + 大标题 + 副标题（技术信息一律只走串口）
+static void show_splash(const String& subtitle = "") {
+    canvas.fillSprite(TFT_WHITE);
+    // 图标 160x160（居中偏上，PROGMEM 灰度位图）
+    int lx = (SCREEN_W - BOOT_LOGO_W) / 2, ly = 240;
+    for (int yy = 0; yy < BOOT_LOGO_H; yy++)
+        for (int xx = 0; xx < BOOT_LOGO_W; xx++) {
+            uint8_t v = BOOT_LOGO[yy * BOOT_LOGO_W + xx];
+            canvas.drawPixel(lx + xx, ly + yy, canvas.color565(v, v, v));
+        }
+    String t = "微信读书";
+    if (g_ui_font.loaded()) { // 字体未就绪时只显示图标（开机第一次调用就是这样）
+        drawUI(t, (SCREEN_W - textWidthUI(t)) / 2, ly + BOOT_LOGO_H + 56);
+        if (subtitle.length())
+            drawUI(subtitle, (SCREEN_W - textWidthUI(subtitle)) / 2, ly + BOOT_LOGO_H + 136);
+    }
+    epd_flush(epd_mode_t::epd_quality);
+}
+
+// 首屏状态行：文字叠加在首屏底部（快刷，不做全屏慢闪；用于 连接WiFi/加载书架 等进度提示）
+static void splash_status(const String& text) {
+    canvas.fillRect(0, 660, SCREEN_W, 80, TFT_WHITE); // 只清状态区
+    drawUI(text, (SCREEN_W - textWidthUI(text)) / 2, 680);
+    epd_flush(epd_mode_t::epd_fast);
+}
+
+// ---------- 二维码登录页 ----------
+// weread_login 模块的 render_qr 回调：把 url 画成二维码 + 状态文字
+static void render_qr(const String& url, const String& status) {
+    using qrcodegen::QrCode;
+    QrCode qr = QrCode::encodeText(url.c_str(), QrCode::Ecc::LOW);
+    canvas.fillSprite(TFT_WHITE);
+    drawUI("微信扫码登录", 20, 16);
+
+    int size = qr.getSize();                 // 模块数（边长）
+    int scale = 400 / size; if (scale < 2) scale = 2;
+    int px = scale * size;
+    int ox = (SCREEN_W - px) / 2, oy = 180;  // 居中
+    // 白色静区 + 边框
+    canvas.fillRect(ox - 16, oy - 16, px + 32, px + 32, TFT_WHITE);
+    canvas.drawRect(ox - 16, oy - 16, px + 32, px + 32, TFT_BLACK);
+    for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+            if (qr.getModule(x, y))
+                canvas.fillRect(ox + x * scale, oy + y * scale, scale, scale, TFT_BLACK);
+
+    drawUI(status, 20, oy + px + 40);
+    drawUI("登录后自动加载书架", 20, oy + px + 96);
+    epd_flush(epd_mode_t::epd_quality);
+}
+
+// 扫码登录循环：失败/超时后等点按重试；2 分钟无操作放弃
+static bool do_qr_login() {
+    while (true) {
+        if (weread_login::run(render_qr, screen_msg)) return true;
+        Serial.println("[login] 未完成，等待点按重试");
+        if (!wait_tap(120000)) return false;
+    }
+}
+
+// ---------- 配置小助手：改单个字段（保留其它字段） ----------
+static void config_set(const String& key, const String& value) {
+    JsonDocument doc;
+    File f = open_config_read();
+    if (f) { deserializeJson(doc, f); f.close(); }
+    doc[key] = value;
+    File w = open_config_write();
+    if (w) { serializeJson(doc, w); w.close(); }
+}
+
+// ---------- 版式设置：加载/保存（v0.2.9） ----------
+// 行距/段距/首行缩进三档（默认 1/1/2 = 标准/四分之一/两字符）
+static int g_line_spacing = 1;
+static int g_para_gap_mode = 1;
+static int g_para_indent = 2;
+
+// 从 config.json 读三档
+static void layout_load() {
+    File f = open_config_read();
+    if (!f) return;
+    JsonDocument doc;
+    if (deserializeJson(doc, f)) { f.close(); return; }
+    f.close();
+    g_line_spacing  = doc["line_spacing"] | 1;
+    g_para_gap_mode = doc["para_gap"]     | 1;
+    g_para_indent   = doc["para_indent"]  | 2;
+    // 防越界（配置文件被手动改坏）
+    g_line_spacing  = constrain(g_line_spacing, 0, 2);
+    g_para_gap_mode = constrain(g_para_gap_mode, 0, 2);
+    g_para_indent   = constrain(g_para_indent, 0, 2);
+}
+
+// 改某一项后立即落盘 + 重排（分页/渲染共用参数函数，改完即生效）
+static void layout_apply() {
+    config_set("line_spacing", String(g_line_spacing));
+    config_set("para_gap",     String(g_para_gap_mode));
+    config_set("para_indent",  String(g_para_indent));
+    paginate_current();
+    g_page = constrain(g_page, 0, (int)g_pages.size() - 1);
+}
+
+// ---------- 阅读进度：本地（SD /weread/progress.json）+ 云端上传 ----------
+static void progress_save_local(const String& bookId, int ch_idx, int page) {
+    if (!storage_sd_ok()) return;
+    if (millis() - g_last_progsave_ms < 3000) return; // 翻页节流 3s
+    g_last_progsave_ms = millis();
+    JsonDocument doc;
+    File f = SD.open("/weread/progress.json", "r");
+    if (f) { deserializeJson(doc, f); f.close(); }
+    JsonObject o = doc[bookId].to<JsonObject>();
+    o["c"] = ch_idx; o["p"] = page;
+    // v0.3.0：加存书名（离线书架兜底用，避免"未知书名"）
+    if (g_cur_book.bookId == bookId && g_cur_book.title.length()) o["t"] = g_cur_book.title;
+    File w = SD.open("/weread/progress.json", "w");
+    if (w) { serializeJson(doc, w); w.close(); }
+
+    // 同步写"上次阅读位置"标记：任何方式重启（含电源键硬复位）后开机直接恢复到本页，
+    // 体验等同"短按休眠、短按唤醒"（其他 PaperS3 项目也是断电+状态恢复的路子）
+    JsonDocument st;
+    st["bookId"] = bookId;
+    st["c"] = ch_idx;
+    st["p"] = page;
+    st["title"] = g_cur_book.title;   // 快速恢复用（不依赖书架加载）
+    st["cover"] = g_cur_book.cover;
+    st["format"] = g_format;
+    File sf = SD.open("/weread/state.json", "w");
+    if (sf) { serializeJson(st, sf); sf.close(); }
+}
+
+static bool progress_load_local(const String& bookId, int& ch_idx, int& page) {
+    ch_idx = 0; page = 0;
+    if (!storage_sd_ok()) return false;
+    File f = SD.open("/weread/progress.json", "r");
+    if (!f) return false;
+    JsonDocument doc;
+    DeserializationError e = deserializeJson(doc, f);
+    f.close();
+    if (e || !doc[bookId].is<JsonObject>()) return false;
+    ch_idx = doc[bookId]["c"] | 0;
+    page   = doc[bookId]["p"] | 0;
+    return ch_idx > 0 || page > 0;
+}
+
+// ---------- 后台网络任务（下一章预取 + 进度上传，不占翻页路径） ----------
+static SemaphoreHandle_t g_net_mtx = nullptr; // 网络/共享资源互斥（递归锁）
+static void net_lock()   { if (g_net_mtx) xSemaphoreTakeRecursive(g_net_mtx, portMAX_DELAY); }
+static void net_unlock() { if (g_net_mtx) xSemaphoreGiveRecursive(g_net_mtx); }
+
+struct UploadJob { char bookId[32]; char uid[32]; int cidx; int pct; };
+static QueueHandle_t g_upload_q = nullptr;    // UploadJob，进度上传
+static QueueHandle_t g_prefetch_q = nullptr;  // PrefetchJob，预取下一章（带 bookId 校验防脏配对）
+static QueueHandle_t g_coverpf_q = nullptr;   // int（书架页号），预取相邻页封面
+static volatile unsigned long g_shelf_cover_new = 0; // 当前页有新封面缓存成功的时刻（后台置位，主循环防抖重绘）
+static QueueHandle_t g_imgpre_q = nullptr;    // int（章下标），补下当前章插图
+
+struct PrefetchJob { char bookId[32]; int next1; };
+
+static void net_worker(void*) {
+    UploadJob uj;
+    PrefetchJob pf;
+    for (;;) {
+        // 章节预取优先（用户马上要看）；队列空时挂起等待
+        if (xQueueReceive(g_prefetch_q, &pf, pdMS_TO_TICKS(2000)) == pdTRUE) {
+            net_lock();
+            // 上下文仍有效才做（bookId 必须还是当前书，防"书=A、目录=B"脏配对）
+            if (g_cur_book.bookId.length() && g_cur_book.bookId == pf.bookId &&
+                pf.next1 >= 1 && pf.next1 <= (int)g_chapters.size()) {
+                BookEntry& b = g_cur_book;
+                ChapterEntry& ch = g_chapters[pf.next1 - 1];
+                if (!blocks_cache_exists(b.bookId, ch.chapterUid)) {
+                    Serial.printf("[预取] 《%s》%s 开始\n", b.title.c_str(), ch.title.c_str());
+                    std::vector<ContentBlock> blocks;
+                    String err;
+                    if (!weread_api::getChapterBlocks(b.bookId, ch, blocks, err)) {
+                        delay(2000); // 偶发连接失败重试一次（与主路径同款）
+                        weread_api::getChapterBlocks(b.bookId, ch, blocks, err);
+                    }
+                    if (!blocks.empty()) {
+                        blocks_cache_save(b.bookId, ch.chapterUid, blocks);
+                        int imgs = 0;
+                        if (!book_img_off(b.bookId)) // 插图关闭的书预取不下载图
+                            for (auto& blk : blocks) if (blk.is_image) { resolve_img(blk.text); imgs++; }
+                        Serial.printf("[预取] 完成 %d 块 %d 图\n", blocks.size(), imgs);
+                    } else {
+                        Serial.println("[预取] 失败: " + err);
+                    }
+                }
+            }
+            net_unlock();
+            delay(800); // 任务间节流：预取完成后歇一会再干下一个（防风控）
+            continue;
+        }
+        // 封面预取（相邻书架页，翻页时封面已在缓存）
+        int cp_page;
+        if (g_coverpf_q && xQueueReceive(g_coverpf_q, &cp_page, 0) == pdTRUE) {
+            // 先短持锁拷贝本批要下的封面 URL；下载期不持批量锁、封面间主动让出 CPU，
+            // 否则批量预取长占网络锁/CPU，用户点书/翻页会被卡住数秒
+            const int MAXJ = 3 * SHELF_PER_PAGE;
+            String jobs[3 * SHELF_PER_PAGE]; int job_page[3 * SHELF_PER_PAGE]; int nj = 0;
+            net_lock();
+            for (int pg = cp_page - 1; pg <= cp_page + 1; pg++) {
+                int start = pg * SHELF_PER_PAGE;
+                if (pg < 0 || start >= (int)g_shelf.size()) continue;
+                int end = min(start + SHELF_PER_PAGE, (int)g_shelf.size());
+                for (int i = start; i < end; i++) {
+                    if (!g_shelf[i].cover.length()) continue;
+                    if (img_render::cached(g_shelf[i].cover).length()) continue; // 已有缓存
+                    jobs[nj] = g_shelf[i].cover; job_page[nj] = pg; nj++;
+                    if (nj >= MAXJ) break;
+                }
+            }
+            net_unlock();
+            bool new_for_current = false;
+            for (int j = 0; j < nj; j++) {
+                String cp = resolve_img(jobs[j]); // 内部逐次加锁，可与主任务网络请求穿插
+                if (cp.length()) {
+                    img_render::ensure_thumb(cp); // 缩略图后台补齐（老缓存自愈，内有绘制锁）
+                    if (job_page[j] == g_shelf_page && g_screen == SCR_SHELF) new_for_current = true;
+                }
+                delay(400); // 让出 CPU：TLS 握手是 CPU 密集活，连着干会饿死主任务
+            }
+            // 整批结束才置位：避免下载活跃期反复整页重绘把主循环占满（翻页会卡）
+            if (new_for_current) g_shelf_cover_new = millis();
+            continue;
+        }
+        // 本章插图补下（开章不挡，后台补齐；仍是当前章才做）
+        int imgpre_ch;
+        if (g_imgpre_q && xQueueReceive(g_imgpre_q, &imgpre_ch, 0) == pdTRUE) {
+            net_lock();
+            if (g_cur_book.bookId.length() && imgpre_ch == g_ch_idx) {
+                int done = 0;
+                for (auto& blk : g_blocks) {
+                    if (!blk.is_image || img_render::cached(blk.text).length()) continue;
+                    resolve_img(blk.text); // 内部有锁（递归互斥）
+                    done++;
+                }
+                if (done) Serial.printf("[预取] 本章插图补下 %d 张\n", done);
+            }
+            net_unlock();
+            continue;
+        }
+        // 没有预取任务时处理上传
+        if (g_upload_q && xQueueReceive(g_upload_q, &uj, 0) == pdTRUE) {
+            static unsigned long last_up = 0;
+            if (millis() - last_up < 30000) continue; // 上传节流 30s
+            last_up = millis();
+            net_lock();
+            String err;
+            if (weread_api::uploadProgress(uj.bookId, uj.uid, uj.cidx, uj.pct, err))
+                Serial.printf("[进度] 已上传 %d%%\n", uj.pct);
+            else
+                Serial.println("[进度] 上传失败: " + err);
+            net_unlock();
+        }
+    }
+}
+
+// 上传当前进度（非阻塞：入队给后台任务；force 跳过节流粗筛）
+static void maybe_upload_progress(bool force) {
+    if (!g_cur_book.bookId.length() || g_ch_idx >= (int)g_chapters.size() || g_pages.empty()) return;
+    if (!force) {
+        static unsigned long last_enqueue = 0;
+        if (millis() - last_enqueue < 30000) return; // 主侧节流粗筛
+        last_enqueue = millis();
+    }
+    if (!g_upload_q) return;
+    UploadJob uj;
+    BookEntry& b = g_cur_book;
+    ChapterEntry& ch = g_chapters[g_ch_idx];
+    strlcpy(uj.bookId, b.bookId.c_str(), sizeof(uj.bookId));
+    strlcpy(uj.uid, ch.chapterUid.c_str(), sizeof(uj.uid));
+    uj.cidx = ch.chapterIdx;
+    uj.pct = (int)((long)(g_page + 1) * 100 / g_pages.size());
+    xQueueSend(g_upload_q, &uj, 0);
+    // 本地书架进度同步更新（显示用）
+    b.progress = uj.pct; b.progressChapterUid = ch.chapterUid;
+    b.readUpdateTime = (uint32_t)time(nullptr);
+}
+
+// ---------- 缓存目录（按书分目录：/weread/cache/<bookId>/，互不错串，可整本清除） ----------
+static String book_cache_dir(const String& bookId) {
+    String d = String(SD_CACHE_DIR) + "/" + bookId;
+    SD.mkdir(SD_WEREAD_DIR);
+    SD.mkdir(SD_CACHE_DIR);
+    SD.mkdir(d.c_str());
+    return d;
+}
+
+// 章节块缓存：<bookId>/ch_<uid>.blk
+// 格式：首行 "B1"，之后每块："I <url>\n" 或 "T <字节数>\n<原始字节>"
+static String blocks_cache_path(const String& bookId, const String& chapterUid) {
+    return book_cache_dir(bookId) + "/ch_" + chapterUid + ".blk";
+}
+
+static bool blocks_cache_load(const String& bookId, const String& chapterUid, std::vector<ContentBlock>& out) {
+    if (!storage_sd_ok()) return false;
+    File f = SD.open(blocks_cache_path(bookId, chapterUid), "r");
+    if (!f) return false;
+    // 注意 println 写的是 \r\n：每行都要 trim 掉 \r，否则魔数/URL 全坏（曾导致缓存永不命中）
+    String magic = f.readStringUntil('\n'); magic.trim();
+    if (magic != "B7") { f.close(); return false; } // B7：B6 及更早可能含脏配对内容，作废
+    out.clear();
+    while (f.available()) {
+        String head = f.readStringUntil('\n'); head.trim();
+        if (head.startsWith("I ")) {
+            ContentBlock b; b.is_image = true; b.text = head.substring(2); b.text.trim();
+            out.push_back(b);
+        } else if (head.startsWith("T ")) {
+            // 格式：T <style> <字节数>
+            int sp = head.indexOf(' ', 2);
+            int style = 0, len = 0;
+            if (sp > 0) { style = head.substring(2, sp).toInt(); len = head.substring(sp + 1).toInt(); }
+            if (len <= 0 || len > 200000) break;
+            ContentBlock b; b.is_image = false; b.style = (uint8_t)style;
+            b.text.reserve(len);
+            for (int i = 0; i < len && f.available(); i++) b.text += (char)f.read();
+            out.push_back(b);
+            while (f.available() && (f.peek() == '\r' || f.peek() == '\n')) f.read(); // 跳过块尾 \r\n
+        } else if (head.length() == 0) {
+            continue;
+        } else break;
+    }
+    f.close();
+    return !out.empty();
+}
+
+static bool blocks_cache_exists(const String& bookId, const String& chapterUid) {
+    return storage_sd_ok() && SD.exists(blocks_cache_path(bookId, chapterUid));
+}
+
+// 整本下载完成标记：<bookId>/done.flag 存章节总数；与当前目录数一致才算"已下载"
+// （目录变多（出新章）则失效，按钮恢复可点，可补下载新章）
+// v0.3.0：书架列表缓存（离线模式用，在线拉书架成功后保存）
+static void shelf_cache_save() {
+    if (!storage_sd_ok() || g_shelf.empty()) return;
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    for (auto& b : g_shelf) {
+        JsonObject o = arr.add<JsonObject>();
+        o["id"] = b.bookId; o["t"] = b.title; o["a"] = b.author;
+        o["c"] = b.cover; o["f"] = b.format; o["p"] = b.progress;
+    }
+    File f = SD.open("/weread/shelf_cache.json", "w");
+    if (f) { serializeJson(doc, f); f.close(); }
+    Serial.printf("[缓存] 书架列表已保存（%d 本）\n", g_shelf.size());
+}
+
+// v0.3.0：离线模式书架——先读书架缓存（完整元数据），没有再扫 SD 缓存目录（兜底）
+static void shelf_load_offline() {
+    g_shelf.clear();
+    if (!storage_sd_ok()) { Serial.println("[离线] SD 不可用"); return; }
+    // 先读书架缓存（在线时保存的完整元数据）
+    File cf = SD.open("/weread/shelf_cache.json", "r");
+    if (cf) {
+        JsonDocument doc;
+        if (deserializeJson(doc, cf) == DeserializationError::Ok) {
+            for (JsonObject o : doc.as<JsonArray>()) {
+                BookEntry b;
+                b.bookId = o["id"] | "";
+                b.title = o["t"] | "未知书名";
+                b.author = o["a"] | "";
+                b.cover = o["c"] | "";
+                b.format = o["f"] | "epub";
+                b.progress = o["p"] | 0;
+                g_shelf.push_back(b);
+            }
+            cf.close();
+            Serial.printf("[离线] 书架缓存加载 %d 本\n", g_shelf.size());
+            return;
+        }
+        cf.close();
+    }
+    // 书架缓存没有/坏了：扫 SD 缓存目录兜底（只有已下载的书，元数据可能不全）
+    Serial.println("[离线] 无书架缓存，扫描已下载目录");
+    JsonDocument prog_doc;
+    File pf = SD.open("/weread/progress.json", "r");
+    if (pf) { deserializeJson(prog_doc, pf); pf.close(); }
+    File root = SD.open("/weread/cache");
+    if (!root) { Serial.println("[离线] 无缓存目录"); return; }
+    File dir = root.openNextFile();
+    while (dir) {
+        if (dir.isDirectory()) {
+            String bookId = String(dir.name()).substring(String("/weread/cache/").length());
+            String detail_path = String(dir.path()) + "/detail.json";
+            if (SD.exists(detail_path.c_str())) {
+                File f = SD.open(detail_path, "r");
+                if (f) {
+                    JsonDocument doc;
+                    if (deserializeJson(doc, f) == DeserializationError::Ok) {
+                        BookEntry b;
+                        b.bookId = bookId.c_str();
+                        b.title = doc["title"] | "";
+                        b.author = doc["author"] | "";
+                        b.cover = doc["cover"] | "";
+                        if (!b.title.length() && prog_doc[bookId].is<JsonObject>()) {
+                            b.title = prog_doc[bookId]["t"] | "";
+                        }
+                        if (!b.title.length()) b.title = "未知书名";
+                        String toc_path = String(dir.path()) + "/toc.json";
+                        if (SD.exists(toc_path.c_str())) {
+                            File tf = SD.open(toc_path, "r");
+                            if (tf) {
+                                JsonDocument tdoc;
+                                if (deserializeJson(tdoc, tf) == DeserializationError::Ok) {
+                                    b.format = tdoc["f"] | "epub";
+                                }
+                                tf.close();
+                            }
+                        }
+                        if (!b.format.length()) b.format = "epub";
+                        b.progress = 0;
+                        g_shelf.push_back(b);
+                    }
+                    f.close();
+                }
+            }
+        }
+        dir.close();
+        dir = root.openNextFile();
+    }
+    root.close();
+    Serial.printf("[离线] 扫描到 %d 本已下载的书\n", g_shelf.size());
+}
+
+static bool book_download_done(const String& bookId, int total) {
+    if (!storage_sd_ok() || total <= 0) return false;
+    File f = SD.open(book_cache_dir(bookId) + "/done.flag", "r");
+    if (!f) return false;
+    int n = f.readStringUntil('\n').toInt();
+    f.close();
+    return n == total;
+}
+static void book_download_done_mark(const String& bookId, int total) {
+    if (!storage_sd_ok()) return;
+    File f = SD.open(book_cache_dir(bookId) + "/done.flag", "w");
+    if (f) { f.println(total); f.close(); }
+}
+
+static void blocks_cache_save(const String& bookId, const String& chapterUid, const std::vector<ContentBlock>& blocks) {
+    if (!storage_sd_ok() || blocks.empty()) return;
+    SD.mkdir(SD_WEREAD_DIR);
+    SD.mkdir(SD_CACHE_DIR);
+    File f = SD.open(blocks_cache_path(bookId, chapterUid), "w");
+    if (!f) return;
+    f.println("B7");
+    for (auto& b : blocks) {
+        if (b.is_image) f.println("I " + b.text);
+        else { f.printf("T %d %d\n", (int)b.style, b.text.length()); f.print(b.text); f.println(); }
+    }
+    f.close();
+}
+
+// ---------- 图片解析统一入口 ----------
+// http(s) 直链 → img_render::fetch；tarimg:/epubimg: 标记（EPUB 整包防御路径）暂未实现跳过；
+// 兼容旧缓存里错误归一化的 weread.qq.com/../ 形态（Web 阅读器 UI 装饰图，非书籍内容）→ 跳过
+static String resolve_img(const String& ref) {
+    if (ref.startsWith("tarimg:") || ref.startsWith("epubimg:")) return "";
+    if (ref.indexOf("weread.qq.com/../") >= 0 || ref.indexOf("weread.qq.com/Images/") >= 0) return "";
+    net_lock();   // 图片下载会话与后台预取任务互斥
+    String p = img_render::fetch(ref);
+    net_unlock();
+    return p;
+}
+
+// ---------- 版式参数（v0.2.9：行距/段距/首行缩进可调，存 config.json） ----------
+// 中文排版规范：版心左右等宽居中；段首缩进两个中文字符；段间距 > 行间距
+#define BODY_MARGIN 30                            // 版心左右边距（等宽居中）
+static int page_max_w()     { return SCREEN_W - 2 * BODY_MARGIN; }
+static int ui_line_h()      { return (g_ui_font.loaded() ? g_ui_font.fontHeight() : 22) + 10; }
+
+// 行距档位：0=紧凑(+6) 1=标准(+10) 2=宽松(+16)，存 config.json "line_spacing"
+static int read_line_h() {
+    int base = (g_read_font.loaded() ? g_read_font.fontHeight() : 22);
+    int gap = (g_line_spacing == 0) ? 6 : (g_line_spacing == 2) ? 16 : 10;
+    return base + gap;
+}
+
+static int page_area_h()    { return SCREEN_H - 80 - 40; } // 版心像素高（标题 80 + 页脚 40）
+
+// 段间距档位：0=无 1=行距/4 2=行距/2，存 config.json "para_gap"
+static int para_gap() {
+    if (g_para_gap_mode == 0) return 0;
+    return read_line_h() / ((g_para_gap_mode == 2) ? 2 : 4);
+}
+
+// 首行缩进档位：0=无 1=1字符 2=2字符，存 config.json "para_indent"
+static int para_indent_w() {
+    if (g_para_indent == 0) return 0;
+    int cw = (g_read_font.loaded() ? g_read_font.textWidth("一") : 18);
+    return cw * g_para_indent;
+}
+
+// 是否段首：块起点或前一字符是换行
+static bool is_para_start(const String& text, int idx) {
+    return idx <= 0 || text[idx - 1] == '\n';
+}
+static int page_max_img_h() { return page_area_h() - 120; } // 标题/页脚/上下留白后的图片最大高
+
+// 计算从 idx 开始的一行（按版心像素宽度折行）的结束 offset；分页与渲染共用，保证页与页衔接一致
+// font：测宽用字体（正文=g_read_font，UI=g_ui_font）；wscale：宽度倍率（h1 放大 2 倍时传 2.0）
+static int next_line_end(EdcFont& font, const String& text, int idx, int max_w, float wscale = 1.0f) {
+    int tlen = text.length();
+    int end = idx, w = 0;
+    while (end < tlen) {
+        uint8_t c = (uint8_t)text[end];
+        if (c == '\n') { end++; break; }
+        int step = (c < 0x80) ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+        String ch = text.substring(end, end + step);
+        int cw = font.loaded() ? (int)(font.textWidth(ch) * wscale) : (int)((c < 0x80 ? 8 : 16) * wscale);
+        if (w + cw > max_w && end > idx) break;
+        w += cw; end += step;
+    }
+    return (end == idx) ? idx + 1 : end; // 防死循环
+}
+
+// 画一段多行文字（自动折行，限 max_lines 行），返回结束 y（UI 内容，用 UI 字体测宽/行高）
+static int draw_paragraph(const String& text, int x, int y, int max_w, int max_lines) {
+    int lines = 0, idx = 0, lh = ui_line_h();
+    while (idx < (int)text.length() && lines < max_lines) {
+        int end = next_line_end(g_ui_font, text, idx, max_w);
+        String line = text.substring(idx, end);
+        line.trim();
+        if (line.length()) { drawUI(line, x, y); y += lh; lines++; }
+        idx = end;
+    }
+    return y;
+}
+
+// ---------- 图片块尺寸（分页/渲染共用，保证一致） ----------
+// 缩放规则与 img_render::draw 一致：等比缩进 max_w × max_img_h，永不上采样
+static int img_scaled_h(int w, int h) {
+    if (w <= 0 || h <= 0) return 0;
+    float s = min((float)page_max_w() / w, (float)page_max_img_h() / h);
+    if (s > 1.0f) s = 1.0f;
+    return (int)(h * s);
+}
+
+// 取图片块高度：仅查缓存（不触发下载），未缓存用估算高；下载后若与估算不符会触发重新分页
+#define IMG_EST_H 300 // 未下载插图的估算高度（分页占位用）
+static int img_block_h(const String& url) {
+    String p = img_render::cached(url);
+    if (!p.length()) return IMG_EST_H;
+    int w, h;
+    if (!img_render::size(p, w, h)) return IMG_EST_H;
+    return img_scaled_h(w, h);
+}
+
+// ---------- 书架 ----------
+static void sort_shelf_recent() { // 最近阅读在前（无进度记录的保持原顺序在后）
+    std::stable_sort(g_shelf.begin(), g_shelf.end(),
+        [](const BookEntry& a, const BookEntry& b) { return a.readUpdateTime > b.readUpdateTime; });
+}
+
+static int shelf_per_page() { return SHELF_PER_PAGE; }
+static int shelf_row_h()    { return (SCREEN_H - 140) / SHELF_PER_PAGE; }
+
+// ---------- 全局弹出式菜单（v0.2.9：所有页面点右上角状态栏图标弹出 睡眠/WiFi/登录） ----------
+static bool g_popup_menu_open = false;
+// v0.3.0：离线模式（WiFi 连不上时进书架看缓存书，不自动重连）
+static bool g_offline_mode = false;
+
+// 前向声明（enter_sleep 在文件后面定义；shelf_relogin 66 行已声明；run_provisioning_portal 在 provision.h）
+static void enter_sleep();
+
+// 画弹出菜单（右上角下拉，覆盖在当前页面上，宽松间距）
+static void draw_popup_menu() {
+    if (!g_popup_menu_open) return;
+    // v0.3.0：离线模式菜单项不同（重连 WiFi 替代重新登录）
+    const char* items[3];
+    if (g_offline_mode) {
+        items[0] = "睡眠"; items[1] = "重连 WiFi"; items[2] = "WiFi 配网";
+    } else {
+        items[0] = "睡眠"; items[1] = "WiFi 配网"; items[2] = "重新登录";
+    }
+    const int MW = 160, MH = 3 * 56 + 24; // 菜单宽 160，3 行各 56 + 上下边距（宽松）
+    const int MX = SCREEN_W - 20 - MW, MY = 50;
+    // 白底黑框阴影
+    canvas.fillRoundRect(MX + 3, MY + 3, MW, MH, 10, TFT_LIGHTGRAY); // 阴影
+    canvas.fillRoundRect(MX, MY, MW, MH, 10, TFT_WHITE);
+    canvas.drawRoundRect(MX, MY, MW, MH, 10, TFT_BLACK);
+    canvas.drawRoundRect(MX + 1, MY + 1, MW - 2, MH - 2, 9, TFT_BLACK); // 加粗边框
+    for (int i = 0; i < 3; i++) {
+        int iy = MY + 12 + i * 56;
+        drawUI(items[i], MX + 24, iy + 12); // 左缩进 24，行内垂直居中（宽松）
+    }
+}
+
+// 处理弹出菜单触摸（返回 true=已处理，调用方不再继续）
+static bool handle_popup_menu_touch(int x, int y) {
+    if (!g_popup_menu_open) return false;
+    const int MW = 160, MH = 3 * 56 + 24;
+    const int MX = SCREEN_W - 20 - MW, MY = 50;
+    // 点菜单外：关闭菜单
+    if (x < MX || x > MX + MW || y < MY || y > MY + MH) {
+        g_popup_menu_open = false;
+        return true; // 调用方重绘
+    }
+    // 点菜单项（v0.3.0：离线模式菜单项不同）
+    int row = (y - MY - 12) / 56;
+    if (g_offline_mode) {
+        if (row == 0) { // 睡眠
+            g_popup_menu_open = false;
+            Serial.println("[菜单] 睡眠");
+            enter_sleep();
+        } else if (row == 1) { // 重连 WiFi（手动触发，成功后退出离线模式）
+            g_popup_menu_open = false;
+            Serial.println("[菜单] 手动重连 WiFi");
+            screen_msg("正在重连 WiFi...", "扫描可见网络");
+            if (WR.connectWiFiMulti()) {
+                g_offline_mode = false;
+                Serial.println("[wifi] 重连成功，重启进在线模式");
+                screen_msg("WiFi 已连接", "重启加载书架");
+                delay(2000);
+                ESP.restart(); // 重启走正常启动流程（拉书架等）
+            } else {
+                Serial.println("[wifi] 重连失败，保持离线模式");
+                screen_msg("重连失败", "仍是离线模式");
+                delay(1000);
+            }
+        } else if (row == 2) { // WiFi 配网
+            g_popup_menu_open = false;
+            Serial.println("[菜单] WiFi 配网");
+            run_provisioning_portal(screen_msg, ""); // 永不返回（成功后重启）
+        }
+    } else {
+        if (row == 0) { // 睡眠
+            g_popup_menu_open = false;
+            Serial.println("[菜单] 睡眠");
+            enter_sleep();
+        } else if (row == 1) { // WiFi 配网
+            g_popup_menu_open = false;
+            Serial.println("[菜单] WiFi 配网");
+            run_provisioning_portal(screen_msg, ""); // 永不返回（成功后重启）
+        } else if (row == 2) { // 重新登录
+            g_popup_menu_open = false;
+            Serial.println("[菜单] 重新登录");
+            shelf_relogin();
+        }
+    }
+    return true;
+}
+
+static void show_shelf(bool fast = false) {
+    g_shelf_cover_new = 0;
+    bool transition = (g_screen != SCR_SHELF);
+    if (transition && g_screen == SCR_READING) {
+        g_reader_menu_open = false;
+        sync_with_cloud(true, true); // 离开阅读前精准推送一次进度并断 WiFi
+    }
+    g_screen = SCR_SHELF;
+    canvas.fillSprite(COL_V2_WHITE);
+
+    // 顶栏：大标题「书架」+ 书本数 + 状态图标
+    drawUIBold("书架", 28, 16);
+    String cnt_s = String(g_shelf.size()) + " 本" + (g_offline_mode ? " · 离线" : "");
+    drawUIGray(cnt_s, 118, 20, 140, 255, false);
+    draw_status_icons(16);
+    canvas.drawFastHLine(28, 70, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
+
+    int row_h = (SCREEN_H - 166) / SHELF_PER_PAGE;
+    int total_pages = max(1, ((int)g_shelf.size() + SHELF_PER_PAGE - 1) / SHELF_PER_PAGE);
+    g_shelf_page = constrain(g_shelf_page, 0, total_pages - 1);
+
+    int start = g_shelf_page * SHELF_PER_PAGE;
+    int end = min(start + SHELF_PER_PAGE, (int)g_shelf.size());
+    for (int i = start; i < end; i++) {
+        int y = 86 + (i - start) * row_h;
+        BookEntry& b = g_shelf[i];
+        int cw = 88, ch = min(122, row_h - 24);
+        String cp = b.cover.length() ? img_render::cached(b.cover) : "";
+        int drawn = cp.length() ? img_render::draw(&canvas, cp, 28, y + 6, cw, ch) : 0;
+        if (drawn <= 0) {
+            draw_v2_book_placeholder(canvas, 28, y + 6, cw, ch, b.title);
+        } else {
+            canvas.drawRoundRect(28, y + 6, cw, ch, 6, COL_V2_LIGHT_GRAY);
+        }
+        int tx0 = 136;
+        drawUIBold(truncate_px(b.title, SCREEN_W - tx0 - 28), tx0, y + 10);
+        if (b.author.length()) {
+            drawUIGray(truncate_px(b.author, SCREEN_W - tx0 - 28), tx0, y + 52, 95, 255, false);
+        }
+        // 精细 2px 进度条 + 百分比
+        int prog = constrain(b.progress, 0, 100);
+        int bar_y = y + ch - 12;
+        int bar_w = SCREEN_W - tx0 - 102;
+        canvas.fillRoundRect(tx0, bar_y, bar_w, 5, 2, COL_V2_LIGHT_GRAY);
+        if (prog > 0) {
+            int fw = max(4, bar_w * prog / 100);
+            canvas.fillRoundRect(tx0, bar_y, fw, 5, 2, COL_V2_BLACK);
+        }
+        String pg = String(prog) + "%";
+        drawUIGray(pg, SCREEN_W - 28 - textWidthUI(pg), bar_y - 18, 95, 255, false);
+
+        if (i < end - 1) {
+            canvas.drawFastHLine(tx0, y + row_h - 4, SCREEN_W - tx0 - 28, COL_V2_LIGHT_GRAY);
+        }
+    }
+
+    // 底部圆角翻页栏
+    canvas.drawFastHLine(28, SCREEN_H - 76, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
+    canvas.drawRoundRect(28, SCREEN_H - 60, 120, 44, 22, COL_V2_MID_GRAY);
+    drawUIGray("‹ 上页", 28 + (120 - textWidthUI("‹ 上页")) / 2, SCREEN_H - 54, 95, 255, false);
+
+    String pg = String(g_shelf_page + 1) + " / " + String(total_pages);
+    drawUIGray(pg, (SCREEN_W - textWidthUI(pg)) / 2, SCREEN_H - 54, 95, 255, false);
+
+    canvas.drawRoundRect(SCREEN_W - 148, SCREEN_H - 60, 120, 44, 22, COL_V2_BLACK);
+    canvas.drawRoundRect(SCREEN_W - 147, SCREEN_H - 59, 118, 42, 21, COL_V2_BLACK);
+    drawUI("下页 ›", SCREEN_W - 148 + (120 - textWidthUI("下页 ›")) / 2, SCREEN_H - 54);
+
+    draw_popup_menu();
+    static int fast_n = 0;
+    if (fast && ++fast_n % g_v2.full_refresh_every) epd_flush(epd_mode_t::epd_fast);
+    else { epd_flush(epd_mode_t::epd_quality); fast_n = 0; }
+    if (transition && g_touch_q) xQueueReset(g_touch_q);
+    if (g_coverpf_q) { int p = g_shelf_page; xQueueOverwrite(g_coverpf_q, &p); }
+}
+
+// ---------- 目录缓存（SD /weread/cache/toc_<bookId>.json；目录很少变） ----------
+static String toc_cache_path(const String& bookId) {
+    return book_cache_dir(bookId) + "/toc.json"; // 按书分目录（早期平铺文件已废弃）
+}
+
+static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out, String& format) {
+    if (!storage_sd_ok()) return false;
+    File f = SD.open(toc_cache_path(bookId), "r");
+    if (!f) return false;
+    JsonDocument doc;
+    DeserializationError e = deserializeJson(doc, f);
+    f.close();
+    if (e) { out.clear(); return false; } // 失败必须清空，防"当前书=A、目录=B"错位
+    format = doc["f"] | "";
+    out.clear();
+    for (JsonObject c : doc["c"].as<JsonArray>()) {
+        ChapterEntry ce;
+        ce.chapterUid = c["u"].as<String>();
+        ce.title      = c["t"].as<String>();
+        ce.chapterIdx = c["i"] | 0;
+        ce.tar        = c["tar"].as<String>();
+        if (ce.chapterUid.length()) out.push_back(ce);
+    }
+    return !out.empty();
+}
+
+static void toc_cache_save(const String& bookId, const std::vector<ChapterEntry>& chs, const String& format) {
+    if (!storage_sd_ok() || chs.empty()) return;
+    JsonDocument doc;
+    doc["f"] = format;
+    JsonArray arr = doc["c"].to<JsonArray>();
+    for (auto& ce : chs) {
+        JsonObject c = arr.add<JsonObject>();
+        c["u"] = ce.chapterUid; c["t"] = ce.title; c["i"] = ce.chapterIdx;
+        if (ce.tar.length()) c["tar"] = ce.tar;
+    }
+    File f = SD.open(toc_cache_path(bookId), "w");
+    if (f) { serializeJson(doc, f); f.close(); }
+}
+
+// 拉目录到 g_chapters（先 SD 缓存，未命中走网络并缓存；网络段加锁与后台任务互斥）
+static bool fetch_toc(const String& bookId, String& err) {
+    if (toc_cache_load(bookId, g_chapters, g_format)) {
+        Serial.printf("[目录] 缓存命中 %s %d 章\n", bookId.c_str(), g_chapters.size());
+        return true;
+    }
+    g_chapters.clear(); // 先清掉别的书的目录：否则网络失败时会把错目录存进新书的缓存（脏配对污染源！）
+    // 偶发连接失败（sock<0）最多试 3 次，退避 1.5s/3s
+    for (int attempt = 0; attempt < 3 && g_chapters.empty(); attempt++) {
+        if (attempt) delay(1500 * attempt);
+        net_lock();
+        weread_api::getChapterInfos(bookId, g_chapters, g_format, err);
+        net_unlock();
+    }
+    if (g_chapters.empty()) return false;
+    toc_cache_save(bookId, g_chapters, g_format);
+    return true;
+}
+// ---------- 详情缓存（SD /weread/cache/detail_<bookId>.json；简介+评论，命中即离线可读） ----------
+static String detail_cache_path(const String& bookId) {
+    return book_cache_dir(bookId) + "/detail.json";
+}
+
+static bool detail_cache_load(const String& bookId, BookDetail& d, std::vector<Review>& revs) {
+    if (!storage_sd_ok()) return false;
+    File f = SD.open(detail_cache_path(bookId), "r");
+    if (!f) return false;
+    JsonDocument doc;
+    DeserializationError e = deserializeJson(doc, f);
+    f.close();
+    if (e) return false;
+    d.intro     = doc["i"] | "";
+    d.publisher = doc["p"] | "";
+    revs.clear();
+    for (JsonObject r : doc["r"].as<JsonArray>()) {
+        Review rv;
+        rv.nick    = r["n"].as<String>();
+        rv.content = r["c"].as<String>();
+        if (rv.content.length()) revs.push_back(rv);
+    }
+    return d.intro.length() || !revs.empty();
+}
+
+static void detail_cache_save(const String& bookId, const BookDetail& d, const std::vector<Review>& revs) {
+    if (!storage_sd_ok()) return;
+    if (!d.intro.length() && revs.empty()) return; // 空详情不缓存（多半是临时失败）
+    JsonDocument doc;
+    doc["title"] = d.title;   // v0.3.0：离线书架用（书名/作者/封面）
+    doc["author"] = d.author;
+    doc["cover"] = d.cover;
+    doc["i"] = d.intro;
+    doc["p"] = d.publisher;
+    JsonArray arr = doc["r"].to<JsonArray>();
+    for (auto& rv : revs) {
+        JsonObject r = arr.add<JsonObject>();
+        r["n"] = rv.nick; r["c"] = rv.content;
+    }
+    File f = SD.open(detail_cache_path(bookId), "w");
+    if (f) { serializeJson(doc, f); f.close(); }
+}
+
+// ---------- 插图开关（按书记忆，SD /weread/imgoff.json；图多的书关掉后不下载不渲染） ----------
+static bool book_img_off(const String& bookId) {
+    if (!storage_sd_ok()) return false;
+    File f = SD.open("/weread/imgoff.json", "r");
+    if (!f) return false;
+    JsonDocument doc;
+    DeserializationError e = deserializeJson(doc, f);
+    f.close();
+    return !e && (doc[bookId] | false);
+}
+
+static void book_img_off_set(const String& bookId, bool off) {
+    if (!storage_sd_ok()) return;
+    JsonDocument doc;
+    File f = SD.open("/weread/imgoff.json", "r");
+    if (f) { deserializeJson(doc, f); f.close(); }
+    if (off) doc[bookId] = true;
+    else doc.remove(bookId);
+    File w = SD.open("/weread/imgoff.json", "w");
+    if (w) { serializeJson(doc, w); w.close(); }
+}
+
+// ---------- 书籍详情页 ----------
+static BookDetail g_detail;
+static std::vector<Review> g_reviews;
+
+static void render_book_detail() {
+    g_screen = SCR_BOOK;
+    canvas.fillSprite(COL_V2_WHITE);
+    BookEntry& b = g_cur_book;
+    String title = g_detail.title.length() ? g_detail.title : b.title.c_str();
+    String author = g_detail.author.length() ? g_detail.author : b.author.c_str();
+
+    // 顶栏
+    drawUIBold("‹ 书架", 28, 18);
+    draw_status_icons(16);
+    canvas.drawFastHLine(28, 68, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
+
+    // 左侧圆角封面
+    String cp = b.cover.length() ? resolve_img(b.cover) : "";
+    int drawn = cp.length() ? img_render::draw(&canvas, cp, 28, 92, 168, 232) : 0;
+    if (drawn <= 0) {
+        draw_v2_book_placeholder(canvas, 28, 92, 168, 232, title);
+    } else {
+        canvas.drawRoundRect(28, 92, 168, 232, 8, COL_V2_LIGHT_GRAY);
+    }
+
+    // 右侧标题/作者/进度条
+    int x0 = 218, y = 96;
+    y = draw_paragraph(title, x0, y, SCREEN_W - x0 - 28, 2) + 8;
+    if (author.length()) { drawUIGray(truncate_px(author, SCREEN_W - x0 - 28), x0, y, 95); y += ui_line_h(); }
+    if (g_detail.publisher.length()) { drawUIGray(truncate_px(g_detail.publisher, SCREEN_W - x0 - 28), x0, y, 145); y += ui_line_h(); }
+
+    int prog = constrain(b.progress, 0, 100);
+    int bar_y = 278;
+    int bar_w = SCREEN_W - x0 - 28;
+    canvas.fillRoundRect(x0, bar_y, bar_w, 6, 3, COL_V2_LIGHT_GRAY);
+    if (prog > 0) canvas.fillRoundRect(x0, bar_y, max(6, bar_w * prog / 100), 6, 3, COL_V2_BLACK);
+    String pg_s = "已读 " + String(prog) + "% · " + String(g_chapters.size()) + " 章";
+    drawUIGray(pg_s, x0, bar_y + 14, 95);
+
+    // 主次胶囊按钮：实心黑底白字「继续阅读」+ 白底黑框「下载整本/已缓存」
+    bool dl_done = book_download_done(b.bookId, g_chapters.size());
+    canvas.fillRoundRect(28, 356, 260, 64, 32, COL_V2_BLACK);
+    drawUIWhiteOnBlack("继续阅读", 28 + (260 - textWidthUI("继续阅读")) / 2, 372, true);
+
+    canvas.fillRoundRect(306, 356, 206, 64, 32, COL_V2_WHITE);
+    canvas.drawRoundRect(306, 356, 206, 64, 32, COL_V2_BLACK);
+    canvas.drawRoundRect(307, 357, 204, 62, 31, COL_V2_BLACK);
+    const char* dl_label = dl_done ? "已缓存" : "下载整本";
+    drawUI(dl_label, 306 + (206 - textWidthUI(dl_label)) / 2, 372);
+
+    // 功能选项圆角卡：查看目录 + 正文插图显示开关
+    canvas.drawRoundRect(28, 446, SCREEN_W - 56, 112, 14, COL_V2_LIGHT_GRAY);
+    canvas.drawRoundRect(29, 447, SCREEN_W - 58, 110, 13, COL_V2_LIGHT_GRAY);
+    String toc_s = "查看目录（共 " + String(g_chapters.size()) + " 章）";
+    drawUI(toc_s, 48, 458);
+    drawUIGray("›", SCREEN_W - 56, 458, 145);
+    canvas.drawFastHLine(48, 502, SCREEN_W - 96, COL_V2_LIGHT_GRAY);
+    drawUI("正文插图显示", 48, 514);
+    draw_v2_switch(canvas, SCREEN_W - 104, 516, !book_img_off(b.bookId));
+
+    // 内容简介
+    int iy = 584;
+    if (g_detail.intro.length()) {
+        drawUIGray("内容简介", 28, iy, 145);
+        iy += ui_line_h();
+        draw_paragraph(g_detail.intro, 28, iy, SCREEN_W - 56, 6);
+    }
+
+    draw_popup_menu();
+    epd_flush(epd_mode_t::epd_quality);
+    if (g_touch_q) xQueueReset(g_touch_q);
+}
+
+static void open_book_detail(int shelf_idx) {
+    g_book_idx = shelf_idx;
+    g_cur_book = g_shelf[shelf_idx];
+    BookEntry& b = g_cur_book;
+    String err;
+    g_detail = BookDetail();
+    g_reviews.clear();
+
+    // 详情先查缓存：命中则离线直出（简介/评论不重新联网）
+    if (detail_cache_load(b.bookId, g_detail, g_reviews)) {
+        Serial.println("[详情] 缓存命中");
+    } else {
+        screen_msg("加载详情...", b.title);
+        net_lock();
+        for (int i = 0; i < 2; i++) { // 偶发连接中止重试一次
+            if (weread_api::getBookDetail(b.bookId, g_detail, err)) break;
+            if (i == 0) { Serial.println("[详情] info 重试"); delay(1000); }
+        }
+        for (int i = 0; i < 2; i++) {
+            if (weread_api::getHotReviews(b.bookId, g_reviews, 2, err)) break;
+            if (i == 0) { Serial.println("[详情] 评论重试"); delay(1000); }
+        }
+        net_unlock();
+        detail_cache_save(b.bookId, g_detail, g_reviews);
+    }
+
+    if (!fetch_toc(b.bookId, err)) {
+        Serial.println("[错误] 目录: " + err);
+        if (err.indexOf("-2012") >= 0 && WR.rtDead()) {
+            // wr_rt 已被服务器判死，续期无路，引导扫码重登后重试进详情
+            screen_msg("登录已过期", "点按屏幕扫码登录");
+            wait_tap(60000);
+            if (do_qr_login()) open_book_detail(shelf_idx);
+            else show_shelf();
+            return;
+        }
+        screen_msg("目录获取失败", err);
+        if (g_touch_q) xQueueReset(g_touch_q);
+        return;
+    }
+    Serial.printf("[详情] 《%s》 %d 章 评论 %d 条\n", b.title.c_str(), g_chapters.size(), g_reviews.size());
+    render_book_detail();
+}
+
+// ---------- 打开书 / 章 ----------
+static void open_chapter(int ch_idx, int page = 0);
+
+// 正文获取失败处理页：显示原因，点按=重试，顶部=返回详情/书架；30s 无操作视为返回
+static bool chapter_fail_wait(const String& err) {
+    String hint = err.indexOf("HTTP -1") >= 0 || err.indexOf("请求失败") >= 0 ? "网络连接失败，检查 WiFi 或稍后再试"
+                : err.indexOf("2012") >= 0 ? "登录过期，返回后点右上角登录重扫"
+                : "可能被风控，稍后再试";
+    canvas.fillSprite(TFT_WHITE);
+    drawUIBold("正文获取失败", 24, 140);
+    drawUI(truncate_px(err, 440), 24, 240);
+    drawUI(hint, 24, 320);
+    canvas.drawFastHLine(16, 380, SCREEN_W - 32, TFT_BLACK);
+    drawUI("点按屏幕 = 重试", 24, 430);
+    drawUI("点顶部 = 返回", 24, 500);
+    epd_flush(epd_mode_t::epd_quality);
+    if (g_touch_q) xQueueReset(g_touch_q);
+    TouchPoint pt;
+    if (!g_touch_q || xQueueReceive(g_touch_q, &pt, pdMS_TO_TICKS(30000)) != pdTRUE) return false;
+    return pt.y >= 70; // 中下部=重试，顶部=返回
+}
+
+// ---------- v2 精准到段双向同步（按需短连 Wi-Fi + Pull-Before-Push 只进不退防覆盖） ----------
+static int calc_current_chapter_offset() {
+    if (g_pages.empty() || g_page < 0 || g_page >= (int)g_pages.size()) return 0;
+    Cursor c = g_pages[g_page];
+    int total = 0;
+    for (int i = 0; i < c.blk && i < (int)g_blocks.size(); i++) {
+        if (!g_blocks[i].is_image) total += (int)g_blocks[i].text.length();
+    }
+    if (c.blk >= 0 && c.blk < (int)g_blocks.size() && !g_blocks[c.blk].is_image) {
+        total += min(c.off, (int)g_blocks[c.blk].text.length());
+    }
+    return total;
+}
+
+static String get_current_page_summary() {
+    if (g_pages.empty() || g_page < 0 || g_page >= (int)g_pages.size()) return "";
+    Cursor c = g_pages[g_page];
+    for (int i = c.blk; i < (int)g_blocks.size(); i++) {
+        if (g_blocks[i].is_image) continue;
+        int start = (i == c.blk) ? c.off : 0;
+        if (start >= (int)g_blocks[i].text.length()) continue;
+        String s = g_blocks[i].text.substring(start, min((int)g_blocks[i].text.length(), start + 72));
+        s.trim();
+        if (s.length()) return s;
+    }
+    return "";
+}
+
+static int find_page_for_chapter_offset(int target_off, const String& summary) {
+    if (g_pages.empty()) return 0;
+    // 优先尝试用摘要在当前章精确匹配
+    String needle = summary;
+    needle.trim();
+    if (needle.length() >= 9) {
+        String key = needle.substring(0, min((int)needle.length(), 24));
+        for (int p = 0; p < (int)g_pages.size(); p++) {
+            Cursor c = g_pages[p];
+            if (c.blk < (int)g_blocks.size() && !g_blocks[c.blk].is_image) {
+                int pos = g_blocks[c.blk].text.indexOf(key, max(0, c.off - 120));
+                if (pos >= 0 && pos >= c.off - 60 && pos <= c.off + 600) return p;
+            }
+        }
+    }
+    if (target_off <= 0) return 0;
+    int best_p = 0;
+    for (int p = 0; p < (int)g_pages.size(); p++) {
+        Cursor c = g_pages[p];
+        int acc = 0;
+        for (int i = 0; i < c.blk && i < (int)g_blocks.size(); i++) {
+            if (!g_blocks[i].is_image) acc += (int)g_blocks[i].text.length();
+        }
+        acc += c.off;
+        if (acc <= target_off) best_p = p;
+        else break;
+    }
+    return best_p;
+}
+
+static bool ensure_wifi_short_connect(bool& opened_by_sync) {
+    opened_by_sync = false;
+    if (WiFi.status() == WL_CONNECTED) return true;
+    if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) return false;
+    Serial.println("[同步] 短连 WiFi（限时 4s）...");
+    if (WR.connectWiFiMulti(4000)) {
+        g_offline_mode = false;
+        opened_by_sync = true;
+        v2_rtc_sync_from_ntp();
+        return true;
+    }
+    // 连不上立刻关射频省电
+    WiFi.disconnect(true, false);
+    g_offline_mode = true;
+    return false;
+}
+
+// 双向智能同步：先查云端进度，进度只进不退绝不覆盖手机；同步完若在阅读中立即断 WiFi 省电
+static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
+    if (!g_cur_book.bookId.length() || g_chapters.empty()) return;
+    bool opened_wifi = false;
+    if (WiFi.status() != WL_CONNECTED) {
+        if (!allow_wifi_connect || !ensure_wifi_short_connect(opened_wifi)) {
+            if (is_push) g_pending_sync = true; // 离线看书打脏标记，回家补推
+            return;
+        }
+    }
+
+    net_lock();
+    weread_api::CloudProgress cp;
+    String err;
+    bool got_cloud = weread_api::getBookProgress(g_cur_book.bookId, cp, err);
+    int cloud_ch_idx = -1;
+    if (got_cloud && cp.chapterUid.length()) {
+        for (int i = 0; i < (int)g_chapters.size(); i++) {
+            if (g_chapters[i].chapterUid == cp.chapterUid) { cloud_ch_idx = i; break; }
+        }
+    }
+
+    int local_off = calc_current_chapter_offset();
+    bool cloud_ahead = false;
+    bool local_ahead = false;
+    if (cloud_ch_idx >= 0) {
+        if (cloud_ch_idx > g_ch_idx) cloud_ahead = true;
+        else if (cloud_ch_idx < g_ch_idx) local_ahead = true;
+        else {
+            // 同章比较字偏移（容忍 180 字节小差异防抖）
+            if (cp.chapterOffset > local_off + 180) cloud_ahead = true;
+            else if (local_off > cp.chapterOffset + 180) local_ahead = true;
+        }
+    } else if (is_push) {
+        local_ahead = true;
+    }
+
+    if (cloud_ahead) {
+        // 手机比电纸书更靠后 → 绝不覆盖手机，电纸书主动跟进跳转！
+        Serial.printf("[同步] 手机进度更靠后 (云端 ch=%d off=%d > 本地 ch=%d off=%d)，跳转跟进\n",
+                      cloud_ch_idx, cp.chapterOffset, g_ch_idx, local_off);
+        g_cur_book.progressChapterUid = cp.chapterUid;
+        g_cur_book.progress = cp.progress;
+        g_pending_sync = false;
+        net_unlock();
+        if (g_screen == SCR_READING) {
+            if (cloud_ch_idx != g_ch_idx) {
+                open_chapter(cloud_ch_idx, 0);
+            }
+            int target_p = find_page_for_chapter_offset(cp.chapterOffset, cp.summary);
+            if (target_p != g_page) {
+                g_page = constrain(target_p, 0, max(0, (int)g_pages.size() - 1));
+                invalidate_prerender();
+                render_page(epd_mode_t::epd_fast, true);
+            }
+            progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
+        }
+    } else if ((is_push || g_pending_sync) && (local_ahead || !got_cloud)) {
+        // 本地确实更靠后 → 精确上传 chapterOffset + summary
+        ChapterEntry& ch = g_chapters[constrain(g_ch_idx, 0, (int)g_chapters.size() - 1)];
+        int book_pct = (int)((long)(g_ch_idx + 1) * 100 / max(1, (int)g_chapters.size()));
+        String sm = get_current_page_summary();
+        if (weread_api::uploadProgress(g_cur_book.bookId, ch.chapterUid, ch.chapterIdx, book_pct, err, local_off, sm)) {
+            Serial.printf("[同步] 已精准推送至微信读书: ch=%d off=%d (%d%%)\n", g_ch_idx + 1, local_off, book_pct);
+            g_cur_book.progress = book_pct;
+            g_cur_book.progressChapterUid = ch.chapterUid;
+            g_pending_sync = false;
+        } else {
+            Serial.println("[同步] 推送失败: " + err);
+            g_pending_sync = true;
+        }
+        net_unlock();
+    } else {
+        Serial.println("[同步] 两端进度已一致，无需操作");
+        g_pending_sync = false;
+        net_unlock();
+    }
+
+    // 按需短连省电：阅读中同步完成且本章已缓存时，立即断 Wi-Fi 射频
+    if (opened_wifi && g_screen == SCR_READING) {
+        Serial.println("[省电] 同步完毕，立即关闭 Wi-Fi 射频");
+        WiFi.disconnect(true, false);
+    }
+}
+
+// 继续阅读：先实时查云端精确进度（只进不退），再跳到精准章+页
+static void continue_reading() {
+    if (!g_cur_book.bookId.length() || g_chapters.empty()) return;
+    BookEntry& b = g_cur_book;
+    int ch_idx = 0, page = 0;
+    int loc_ch = 0, loc_page = 0;
+    bool has_loc = progress_load_local(b.bookId, loc_ch, loc_page);
+
+    // 实时拉一次云端进度（允许短连 WiFi）
+    int srv_ch = -1, srv_off = 0;
+    String srv_sm;
+    bool opened_wifi = false;
+    if (WiFi.status() == WL_CONNECTED || ensure_wifi_short_connect(opened_wifi)) {
+        weread_api::CloudProgress cp;
+        String err;
+        net_lock();
+        if (weread_api::getBookProgress(b.bookId, cp, err) && cp.chapterUid.length()) {
+            b.progressChapterUid = cp.chapterUid;
+            b.progress = cp.progress;
+            srv_off = cp.chapterOffset;
+            srv_sm = cp.summary;
+        }
+        net_unlock();
+    }
+
+    if (b.progressChapterUid.length()) {
+        for (int i = 0; i < (int)g_chapters.size(); i++)
+            if (g_chapters[i].chapterUid == b.progressChapterUid) { srv_ch = i; break; }
+    }
+
+    // 只进不退：云端与本地取更靠后者
+    if (srv_ch >= 0 && (!has_loc || srv_ch > loc_ch)) {
+        ch_idx = srv_ch;
+        page = 0;
+    } else if (has_loc && (srv_ch < 0 || loc_ch > srv_ch)) {
+        ch_idx = loc_ch;
+        page = loc_page;
+        g_pending_sync = true;
+    } else if (srv_ch >= 0) {
+        ch_idx = srv_ch;
+        page = has_loc ? loc_page : 0;
+    }
+
+    ch_idx = constrain(ch_idx, 0, (int)g_chapters.size() - 1);
+    Serial.printf("[继续阅读] ch=%d page=%d (srv=%d off=%d loc=%d/%d)\n", ch_idx, page, srv_ch, srv_off, loc_ch, loc_page);
+    open_chapter(ch_idx, page);
+
+    // 若云端有章内偏移且比当前页更靠后，精准对齐到段/页
+    if (srv_ch == ch_idx && srv_off > 0) {
+        int tp = find_page_for_chapter_offset(srv_off, srv_sm);
+        if (tp > g_page) {
+            g_page = constrain(tp, 0, max(0, (int)g_pages.size() - 1));
+            invalidate_prerender();
+            render_page(epd_mode_t::epd_fast, true);
+            progress_save_local(b.bookId, g_ch_idx, g_page);
+        }
+    }
+    if (g_pending_sync) sync_with_cloud(true, false);
+    // 省电：本章已进入阅读，若刚才是短连开的 WiFi 则立刻关闭
+    if (opened_wifi) {
+        WiFi.disconnect(true, false);
+    }
+}
+
+// 下载进度屏（含进度条），异步推送不阻塞
+static void draw_download_progress(const String& title, int done, int total, int fetched) {
+    canvas.fillSprite(TFT_WHITE);
+    drawUI("下载整本", 24, 60);
+    drawUI(truncate_px(title, 440), 24, 150);
+    drawUI(String("进度 ") + done + "/" + total + (fetched ? String(" (新 ") + fetched + ")" : ""), 24, 240);
+    // 进度条
+    int bw = SCREEN_W - 48;
+    canvas.drawRect(24, 300, bw, 26, TFT_BLACK);
+    if (total > 0) canvas.fillRect(26, 302, (int)((long)(bw - 4) * done / total), 22, TFT_BLACK);
+    drawUI("点按屏幕取消", 24, 390);
+    epd_flush_async(epd_mode_t::epd_fast);
+}
+
+// 下载整本：逐章拉 blocks 存 SD 缓存（插图上屏时才按需下载，不在此下载）；点按取消
+static void download_all() {
+    if (!g_cur_book.bookId.length() || g_chapters.empty()) return;
+    BookEntry& b = g_cur_book;
+    int total = g_chapters.size(), done = 0, fetched = 0;
+    unsigned long t0 = millis();
+    draw_download_progress(b.title, 0, total, 0); // 立即显示，别让用户等
+    for (int i = 0; i < total; i++) {
+        // 取消检测（触摸任务在后台填充队列）
+        // v0.2.8：点取消时置 g_net_cancel——进行中的 HTTP 请求完成后后续请求不再发起，
+        // 最坏堵 1 个 HTTP 超时（20s）而不是整章 4 请求 × 2 层重试（数分钟）
+        TouchPoint pt;
+        if (g_touch_q && xQueuePeek(g_touch_q, &pt, 0)) {
+            xQueueReceive(g_touch_q, &pt, 0);
+            xQueueReset(g_touch_q);
+            weread_api::g_net_cancel = true; // 通知网络层停止后续请求
+            net_unlock(); // 先放锁再等，让进行中的请求走完
+            // 等网络层退出（最多等一个 HTTP 超时周期 + 余量）
+            unsigned long wait0 = millis();
+            while (millis() - wait0 < 25000) {
+                delay(200);
+                // 锁可拿了 = 网络层已退出临界区
+                if (xSemaphoreTakeRecursive(g_net_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    xSemaphoreGiveRecursive(g_net_mtx);
+                    break;
+                }
+            }
+            net_lock(); // 恢复锁状态（后面 net_unlock 配对）
+            weread_api::g_net_cancel = false;
+            screen_msg("下载已取消", b.title, String("已完成 ") + done + "/" + total);
+            render_book_detail();
+            return;
+        }
+        ChapterEntry& ch = g_chapters[i];
+        g_last_activity = millis(); // 下载期间保持活跃：防止完成后闲置计时器过期立即休眠
+        if (blocks_cache_exists(b.bookId, ch.chapterUid)) { done++; }
+        else {
+            std::vector<ContentBlock> blocks;
+            String err;
+            net_lock();
+            // v0.2.8：去掉外层整章重试（内层 request_retry 已够；外层重试是数分钟卡死的放大器）
+            // 失败章节记入失败列表，整本下载完后统一报告，不再原地死等
+            bool ok = weread_api::getChapterBlocks(b.bookId, ch, blocks, err);
+            net_unlock();
+            if (ok && !blocks.empty()) {
+                blocks_cache_save(b.bookId, ch.chapterUid, blocks);
+                done++; fetched++;
+            } else {
+                Serial.printf("[下载] 第%d章失败: %s\n", i + 1, err.c_str());
+            }
+        }
+        draw_download_progress(b.title, done, total, fetched); // 每章更新（异步推送）
+    }
+    Serial.printf("[下载] 完成 %d/%d 新拉 %d 耗时 %lus\n", done, total, fetched, (millis() - t0) / 1000);
+    if (done == total && total > 0) { // 全量完成才打标：部分完成不标（补漏时按钮还可用）
+        book_download_done_mark(b.bookId, total);
+        Serial.println("[下载] 已标记 done.flag");
+    }
+    screen_msg("下载完成", b.title, String(done) + "/" + String(total) + " 章");
+    render_book_detail();
+}
+
+// 串口直读（跳过详情页）：N:C
+static void open_book(int shelf_idx, int ch_idx_1based = 1) {
+    BookEntry& b = g_shelf[shelf_idx];
+    screen_msg("拉取目录...", b.title);
+    String err;
+    if (!fetch_toc(b.bookId, err)) {
+        screen_msg("目录获取失败", err); Serial.println("[错误] 目录: " + err);
+        if (g_touch_q) xQueueReset(g_touch_q);
+        return;
+    }
+    g_book_idx = shelf_idx;
+    g_cur_book = g_shelf[shelf_idx];
+    Serial.printf("[目录] 《%s》 %d 章 format=%s\n", b.title.c_str(), g_chapters.size(), g_format.c_str());
+    if (ch_idx_1based < 1 || ch_idx_1based > (int)g_chapters.size()) ch_idx_1based = 1;
+    open_chapter(ch_idx_1based - 1);
+}
+
+// ---------- v2 两级智能休眠：浅睡双击秒醒 + (满1小时且电量<30% 或 满48小时)彻底断电 ----------
+static void enter_sleep() {
+    Serial.println("[睡眠] 准备进入休眠...");
+    g_reader_menu_open = false;
+    g_center_tap_pending = false;
+
+    // 1. 休眠前先精准同步一次进度（不覆盖手机，推完即断 WiFi）
+    if (g_cur_book.bookId.length()) {
+        progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
+        sync_with_cloud(true, true);
+    }
+    if (WR.cookiesDirty()) { WR.saveCookiesToConfig(); WR.clearCookiesDirty(); }
+
+    // 2. 绘制锁屏画面（支持 SD /pic/ 自定义壁纸 或 当前书封面）
+    canvas.fillSprite(COL_V2_WHITE);
+    if (g_cur_book.bookId.length()) {
+        JsonDocument doc;
+        doc["bookId"] = g_cur_book.bookId;
+        doc["c"] = g_ch_idx;
+        doc["p"] = g_page;
+        File w = SD.open("/weread/state.json", "w");
+        if (w) { serializeJson(doc, w); w.close(); }
+    }
+
+    int drawn = 0;
+    if (g_v2.custom_lock_img) {
+        String wall = v2_find_custom_lock_image();
+        if (wall.length()) {
+            drawn = img_render::draw(&canvas, wall, 0, 0, SCREEN_W, SCREEN_H - 96);
+        }
+    }
+    if (drawn <= 0 && g_cur_book.bookId.length()) {
+        BookEntry& b = g_cur_book;
+        String cp = b.cover.length() ? img_render::cached(b.cover) : "";
+        drawn = cp.length() ? img_render::draw(&canvas, cp, 0, 60, SCREEN_W, SCREEN_H - 220) : 0;
+        if (drawn <= 0) {
+            draw_v2_book_placeholder(canvas, (SCREEN_W - 220) / 2, 240, 220, 310, b.title);
+        }
+    }
+    if (g_cur_book.bookId.length()) {
+        String t = truncate_px(g_cur_book.title, SCREEN_W - 56);
+        drawUIBold(t, (SCREEN_W - textWidthUI(t)) / 2, SCREEN_H - 110);
+    }
+    String hint = "已休眠 · 双击屏幕唤醒";
+    drawUIGray(hint, (SCREEN_W - textWidthUI(hint)) / 2, SCREEN_H - 58, 120);
+
+    epd_flush(epd_mode_t::epd_quality);
+    M5.Display.waitDisplay();
+    delay(1200);
+    M5.Display.sleep();
+    WiFi.disconnect(true, false);
+
+    // 3. 浅睡循环：每 1 小时静默唤醒一次测电量；满足 (1h且<30%) 或 (48h) 则彻底断电 powerOff
+    int sleep_hours = 0;
+    Serial.println("[睡眠] 进入浅睡（双击唤醒；每小时检查电量，满1h<30%或满48h彻底断电）");
+    while (true) {
+        M5.Power.lightSleep(3600ULL * 1000000ULL, true); // 1 小时定时唤醒 + GPIO48 触摸唤醒
+
+        if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
+            sleep_hours++;
+            int pct = M5.Power.getBatteryLevel();
+            Serial.printf("[睡眠] 定时巡检: 已浅睡 %d 小时, 电量 %d%%\n", sleep_hours, pct);
+            if ((sleep_hours >= 1 && pct >= 0 && pct < 30) || sleep_hours >= 48) {
+                Serial.println("[睡眠] 达到真休眠条件，执行 M5.Power.powerOff() 彻底断电");
+                delay(50);
+                M5.Power.powerOff(); // 彻底断电（按右侧电源键开机恢复）
+                return;
+            }
+            continue;
+        }
+
+        // 触摸唤醒：判断 700ms 内是否为双击（单击继续睡防口袋误触）
+        TouchPoint pt;
+        unsigned long first_press_ms = 0;
+        while (g_touch_q && xQueueReceive(g_touch_q, &pt, 0)) {
+            if (first_press_ms == 0) first_press_ms = millis();
+        }
+        if (first_press_ms == 0) first_press_ms = millis();
+        unsigned long deadline = millis() + 700;
+        bool double_tap = false;
+        while (millis() < deadline) {
+            uint32_t wait_ms = min((unsigned long)50, deadline - millis());
+            if (g_touch_q && xQueueReceive(g_touch_q, &pt, pdMS_TO_TICKS(wait_ms))) {
+                if (millis() - first_press_ms > 50) {
+                    double_tap = true;
+                    break;
+                }
+            }
+        }
+        if (double_tap) {
+            Serial.println("[睡眠] 检测到双击，秒醒！");
+            break;
+        }
+    }
+
+    // 4. 唤醒恢复：立刻显示原界面（秒开不等待），随后静默同步一次最新进度并断 WiFi
+    M5.Display.wakeup();
+    g_last_activity = millis();
+    g_last_auto_turn_ms = millis();
+    if (g_screen == SCR_READING && !g_pages.empty()) {
+        invalidate_prerender();
+        render_page(epd_mode_t::epd_quality, true);
+        sync_with_cloud(false, true); // 唤醒后拉一次最新进度（含短连→用完即断）
+    } else {
+        show_shelf();
+    }
+    if (g_touch_q) xQueueReset(g_touch_q);
+}
+
+// 休眠恢复：开机时若存在一次性标记 /weread/state.json，直接回到上次阅读页
+static bool try_restore_reading() {
+    if (!storage_sd_ok()) return false;
+    File f = SD.open("/weread/state.json", "r");
+    if (!f) return false;
+    JsonDocument doc;
+    DeserializationError e = deserializeJson(doc, f);
+    f.close();
+    // 不删标记：它随翻页持续重写，永远指向最近阅读位置（回书架时会显式删除）
+    if (e) return false;
+    String bid = doc["bookId"] | "";
+    int c = doc["c"] | 0, p = doc["p"] | 0;
+    if (!bid.length()) return false;
+
+    // 书架已加载则找下标（预取/详情上下文用）；快速恢复时书架可能还没加载，不依赖它
+    g_book_idx = -1;
+    for (int i = 0; i < (int)g_shelf.size(); i++)
+        if (g_shelf[i].bookId == bid) { g_book_idx = i; break; }
+
+    // 恢复当前书上下文（字段全部来自 state.json，不依赖书架）
+    g_cur_book.bookId = bid;
+    g_cur_book.title  = doc["title"] | "";
+    g_cur_book.cover  = doc["cover"] | "";
+    g_format          = doc["format"] | "";
+    if (g_book_idx >= 0) g_cur_book = g_shelf[g_book_idx]; // 书架有则用全量
+
+    // 目录必须命中缓存，否则放弃（走正常书架流程）
+    if (!toc_cache_load(bid, g_chapters, g_format)) {
+        Serial.println("[睡眠] 目录无缓存，放弃快速恢复");
+        g_cur_book.bookId = ""; // 重置，防"当前书=A、目录=B"错位
+        g_book_idx = -1;
+        return false;
+    }
+    c = constrain(c, 0, (int)g_chapters.size() - 1);
+    Serial.printf("[睡眠] 恢复《%s》ch=%d page=%d\n", g_cur_book.title.c_str(), c, p);
+    open_chapter(c, p);
+    return g_screen == SCR_READING;
+}
+
+static void open_chapter(int ch_idx, int page) {
+    if (!g_cur_book.bookId.length() || ch_idx < 0 || ch_idx >= (int)g_chapters.size()) return;
+    invalidate_prerender();
+    BookEntry& b = g_cur_book;
+    ChapterEntry& ch = g_chapters[ch_idx];
+    g_title = ch.title; // 提前设置：拉取进度屏要用（否则显示上一章的旧标题）
+
+    // 先查 SD 缓存，未命中再走网络（blocks 交换整体加锁：后台插图预取任务会并发读 g_blocks）
+    net_lock();
+    bool from_cache = blocks_cache_load(b.bookId, ch.chapterUid, g_blocks);
+    if (from_cache) {
+        Serial.printf("[缓存] 命中 %s_%s %d 块\n", b.bookId.c_str(), ch.chapterUid.c_str(), g_blocks.size());
+    } else {
+        screen_msg("拉取正文...", ch.title);
+        String err;
+        g_stage_ui_ok = true; // 主任务拉取期间允许进度屏（后台任务的打点被禁画）
+        bool ok = weread_api::getChapterBlocks(b.bookId, ch, g_blocks, err);
+        if (!ok) {
+            // e_0 偶发 sock 连接失败（实测重试即恢复）：等 2 秒自动重试一次再报错
+            Serial.println("[正文] 首次失败，2s 后重试: " + err);
+            delay(2000);
+            ok = weread_api::getChapterBlocks(b.bookId, ch, g_blocks, err);
+        }
+        g_stage_ui_ok = false;
+        if (!ok) {
+            net_unlock();
+            Serial.println("[错误] 正文: " + err);
+            // 失败页：点按=重试，顶部=返回（详情/书架）
+            if (chapter_fail_wait(err)) { open_chapter(ch_idx, page); return; }
+            if (g_chapters.size() && g_book_idx >= 0) render_book_detail();
+            else show_shelf();
+            return;
+        }
+        blocks_cache_save(b.bookId, ch.chapterUid, g_blocks);
+    }
+    net_unlock();
+
+    g_ch_idx = ch_idx;
+    g_title = ch.title;
+    g_last_activity = millis(); // 拉取/预取可能耗时较长，完成后重置闲置计时
+    Serial.printf("[正文] 《%s》%s %d 块%s\n", b.title.c_str(), ch.title.c_str(), g_blocks.size(),
+                  from_cache ? "（缓存）" : "");
+    paginate_current();
+    g_page = constrain(page, 0, (int)g_pages.size() - 1);
+    g_fast_count = 0;
+    g_screen = SCR_READING;
+    Serial.printf("[分页] 共 %d 页，起始第 %d 页\n", g_pages.size(), g_page + 1);
+    render_page(epd_mode_t::epd_quality, true); // 章首页全刷（顺带清残影）
+    if (g_touch_q) xQueueReset(g_touch_q);      // 丢弃拉取/渲染期间的点按
+    progress_save_local(b.bookId, g_ch_idx, g_page);
+    maybe_upload_progress(true);
+    // 后台预取下一章（用户翻到时秒开）；队列只保留最新目标，带 bookId 校验
+    if (g_prefetch_q && g_ch_idx + 1 < (int)g_chapters.size()) {
+        PrefetchJob pj;
+        strlcpy(pj.bookId, b.bookId.c_str(), sizeof(pj.bookId));
+        pj.next1 = g_ch_idx + 2; // 下一章 1-based
+        xQueueOverwrite(g_prefetch_q, &pj);
+    }
+    // 本章插图交给后台慢慢下（不再开章时全部堵下载，图多的章不再卡"加载插图"）
+    if (g_imgpre_q) xQueueOverwrite(g_imgpre_q, &g_ch_idx);
+}
+
+// ---------- 正文分页（图文混排，像素级；段首缩进两字符 + 段间距） ----------
+// 把 g_blocks 切成页：记录每页起始游标（空行被 trim 不占行，与渲染逻辑一致）
+static void paginate_current() {
+    g_pages.clear();
+    g_pages.push_back({0, 0});
+    Cursor cur{0, 0};
+    int y = 0, H = page_area_h(), max_w = page_max_w();
+    int lh = read_line_h(), pg_gap = para_gap();
+    while (cur.blk < (int)g_blocks.size()) {
+        ContentBlock& b = g_blocks[cur.blk];
+        if (b.is_image) {
+            if (book_img_off(g_cur_book.bookId)) { cur.blk++; cur.off = 0; continue; } // 插图关闭：整块跳过
+            int need = img_block_h(b.text) + lh / 2; // 图后间距
+            if (y + need > H && y > 0) { // 放不下整块移下页
+                g_pages.push_back({cur.blk, 0});
+                y = 0;
+                continue;
+            }
+            y += need;
+            cur.blk++; cur.off = 0;
+        } else {
+            if (cur.off >= (int)b.text.length()) { cur.blk++; cur.off = 0; continue; }
+            uint8_t st = b.style;
+            int blh = (st == 1) ? lh * 2 : lh;          // h1 行高放大（2x 渲染）
+            float wsc = (st == 1) ? 2.0f : 1.0f;         // h1 宽度倍率
+            bool para = (st == 0) && is_para_start(b.text, cur.off); // 标题不做首行缩进
+            int indent = para ? para_indent_w() : 0;
+            int end = next_line_end(g_read_font, b.text, cur.off, max_w - indent, wsc);
+            String line = b.text.substring(cur.off, end);
+            line.trim();
+            if (line.length()) {
+                int need = blh + ((para && y > 0) ? pg_gap : 0); // 段首行额外加段间距（页首不加）
+                if (y + need > H && y > 0) {
+                    g_pages.push_back({cur.blk, cur.off});
+                    y = 0;
+                    continue; // 本行移下页，重新评估
+                }
+                y += need;
+            }
+            cur.off = end;
+        }
+    }
+}
+
+// ---------- v2 沉浸式阅读页绘制（支持绘制到 canvas 或 PSRAM 预渲染画布 next_canvas） ----------
+static bool render_page_into(M5Canvas& dst, int page_idx, bool allow_net_img, bool& has_image_out) {
+    has_image_out = false;
+    if (g_pages.empty() || page_idx < 0 || page_idx >= (int)g_pages.size()) return false;
+
+    bool dark = g_v2.dark_mode;
+    uint16_t bg_col    = dark ? COL_V2_BLACK : COL_V2_WHITE;
+    uint8_t  bg_g      = dark ? 0 : 255;
+    uint8_t  sub_fg_g  = dark ? 170 : 145;
+    uint16_t track_bg  = dark ? COL_V2_DARK_TRACK : COL_V2_LIGHT_GRAY;
+    uint16_t track_fg  = dark ? COL_V2_WHITE : COL_V2_BLACK;
+
+    dst.fillSprite(bg_col);
+
+    // 极简顶栏（章节名中灰 + 右上状态栏，去掉死黑横线）
+    drawTextToCanvas(dst, g_ui_font, truncate_px(g_title, 260), 28, 12, 1, sub_fg_g, bg_g, false);
+    draw_status_icons_to(dst, 12, dark);
+
+    int lh = read_line_h(), pg_gap = para_gap();
+    int max_w = page_max_w();
+    int H = 80 + page_area_h();
+    int y = 74;
+
+    int img_total = 0, img_no = 0;
+    for (auto& b : g_blocks) if (b.is_image) img_total++;
+
+    Cursor cur = g_pages[page_idx];
+    while (cur.blk < (int)g_blocks.size()) {
+        ContentBlock& b = g_blocks[cur.blk];
+        if (b.is_image) {
+            if (book_img_off(g_cur_book.bookId)) { cur.blk++; cur.off = 0; continue; }
+            has_image_out = true;
+            img_no++;
+            String cp = img_render::cached(b.text);
+            String p = cp;
+            if (!cp.length()) {
+                if (!allow_net_img) return false; // 预渲染阶段不阻塞下载图片
+                drawTextToCanvas(dst, g_ui_font, String("下载插图 ") + img_no + "/" + img_total + "...",
+                                 BODY_MARGIN, SCREEN_H - 56, 1, sub_fg_g, bg_g, false);
+                epd_flush_async(epd_mode_t::epd_fast);
+                TouchPoint pt;
+                if (g_touch_q && xQueuePeek(g_touch_q, &pt, 0)) {
+                    xQueueReset(g_touch_q);
+                    screen_msg("已取消", g_cur_book.title, "点按重进");
+                    return false;
+                }
+                p = resolve_img(b.text);
+            }
+            int h = 0;
+            if (p.length()) {
+                int iw, ih;
+                if (img_render::size(p, iw, ih) && !cp.length() && allow_net_img) {
+                    if (img_scaled_h(iw, ih) != IMG_EST_H) {
+                        paginate_current();
+                        g_page = constrain(g_page, 0, (int)g_pages.size() - 1);
+                        return false;
+                    }
+                }
+                h = img_render::draw(&dst, p, BODY_MARGIN, y, max_w, page_max_img_h());
+            }
+            if (h <= 0) {
+                drawTextToCanvas(dst, g_ui_font, "[图片]", BODY_MARGIN, y, 1, sub_fg_g, bg_g, false);
+                h = lh;
+            }
+            y += h + lh / 2;
+            cur.blk++; cur.off = 0;
+            if (y > SCREEN_H - 80) break;
+        } else {
+            if (cur.off >= (int)b.text.length()) { cur.blk++; cur.off = 0; continue; }
+            uint8_t st = b.style;
+            int blh = (st == 1) ? lh * 2 : lh;
+            float wsc = (st == 1) ? 2.0f : 1.0f;
+            bool para = (st == 0) && is_para_start(b.text, cur.off);
+            int indent = para ? para_indent_w() : 0;
+            int end = next_line_end(g_read_font, b.text, cur.off, max_w - indent, wsc);
+            String line = b.text.substring(cur.off, end);
+            line.trim();
+            if (line.length()) {
+                int need = blh + ((para && y > 74) ? pg_gap : 0);
+                if (y + need > H && y > 74) break;
+                if (para && y > 74) y += pg_gap;
+                drawReadStyleTo(dst, line, BODY_MARGIN + indent, y, st, dark);
+                y += blh;
+            }
+            cur.off = end;
+        }
+    }
+
+    // 极简底栏：左下角页码进度 + 右下角硬件 RTC 时间 + 2px 全宽进度条（零干扰按钮）
+    int book_pct = g_chapters.empty() ? 0 : (int)((long)(g_ch_idx + 1) * 100 / g_chapters.size());
+    String pg = String(page_idx + 1) + " / " + String(g_pages.size()) + "  ·  " + String(book_pct) + "%";
+    drawTextToCanvas(dst, g_ui_font, pg, 28, SCREEN_H - 56, 1, sub_fg_g, bg_g, false);
+
+    String clk = v2_get_clock_hhmm();
+    drawTextToCanvas(dst, g_ui_font, clk, SCREEN_W - 28 - textWidthUI(clk), SCREEN_H - 56, 1, sub_fg_g, bg_g, false);
+
+    int bar_w = SCREEN_W - 56;
+    dst.fillRect(28, SCREEN_H - 18, bar_w, 3, track_bg);
+    int fw = g_pages.size() > 0 ? max(4, (int)((long)bar_w * (page_idx + 1) / g_pages.size())) : 0;
+    dst.fillRect(28, SCREEN_H - 18, fw, 3, track_fg);
+    return true;
+}
+
+// 绘制沉浸阅读页的快捷菜单（点击屏幕中间呼出，纯白底 + 2px 黑边）
+static void draw_reader_quick_menu() {
+    if (!g_reader_menu_open) return;
+
+    // 顶部返回栏（左「‹ 书架」，中书名，右「夜间/日间」+「全刷」）
+    canvas.fillRect(0, 0, SCREEN_W, 72, COL_V2_WHITE);
+    canvas.drawFastHLine(0, 71, SCREEN_W, COL_V2_BLACK);
+    canvas.drawFastHLine(0, 72, SCREEN_W, COL_V2_BLACK);
+    drawUIBold("‹ 书架", 24, 20);
+    drawUIGray(truncate_px(g_cur_book.title, 180), 144, 20, 95);
+
+    const char* dm_lbl = g_v2.dark_mode ? "日间" : "夜间";
+    canvas.fillRoundRect(SCREEN_W - 198, 15, 84, 42, 21, COL_V2_BLACK);
+    drawUIWhiteOnBlack(dm_lbl, SCREEN_W - 198 + (84 - textWidthUI(dm_lbl)) / 2, 20);
+
+    canvas.fillRoundRect(SCREEN_W - 104, 15, 82, 42, 21, COL_V2_WHITE);
+    canvas.drawRoundRect(SCREEN_W - 104, 15, 82, 42, 21, COL_V2_BLACK);
+    drawUI("全刷", SCREEN_W - 104 + (82 - textWidthUI("全刷")) / 2, 20);
+
+    // 底部快捷菜单卡
+    int my = SCREEN_H - 244;
+    canvas.fillRect(0, my, SCREEN_W, 244, COL_V2_WHITE);
+    canvas.drawFastHLine(0, my, SCREEN_W, COL_V2_BLACK);
+    canvas.drawFastHLine(0, my + 1, SCREEN_W, COL_V2_BLACK);
+
+    // 第 1 行：上章 / 章节进度 / 下章
+    canvas.drawRoundRect(24, my + 22, 108, 44, 22, COL_V2_MID_GRAY);
+    drawUI("‹ 上章", 24 + (108 - textWidthUI("‹ 上章")) / 2, my + 28);
+
+    int book_pct = g_chapters.empty() ? 0 : (int)((long)(g_ch_idx + 1) * 100 / g_chapters.size());
+    String ch_s = "第 " + String(g_ch_idx + 1) + " 章 · " + String(book_pct) + "%";
+    drawUIGray(ch_s, (SCREEN_W - textWidthUI(ch_s)) / 2, my + 28, 95);
+
+    canvas.drawRoundRect(SCREEN_W - 132, my + 22, 108, 44, 22, COL_V2_MID_GRAY);
+    drawUI("下章 ›", SCREEN_W - 132 + (108 - textWidthUI("下章 ›")) / 2, my + 28);
+
+    canvas.drawFastHLine(24, my + 90, SCREEN_W - 48, COL_V2_LIGHT_GRAY);
+
+    // 第 2 行：4 个大按钮（目录 / 版式 / 自动翻 / 设置）
+    const char* labels[4] = { "目录", "版式", g_v2.auto_turn_sec > 0 ? "停翻" : "自动翻", "设置" };
+    int bw = 110;
+    int gap = (SCREEN_W - 48 - 4 * bw) / 3;
+    for (int i = 0; i < 4; i++) {
+        int bx = 24 + i * (bw + gap);
+        int by = my + 118;
+        bool active = (i == 2 && g_v2.auto_turn_sec > 0);
+        if (active) {
+            canvas.fillRoundRect(bx, by, bw, 76, 14, COL_V2_BLACK);
+            drawUIWhiteOnBlack(labels[i], bx + (bw - textWidthUI(labels[i])) / 2, by + 22);
+        } else {
+            canvas.fillRoundRect(bx, by, bw, 76, 14, COL_V2_WHITE);
+            canvas.drawRoundRect(bx, by, bw, 76, 14, COL_V2_MID_GRAY);
+            drawUI(labels[i], bx + (bw - textWidthUI(labels[i])) / 2, by + 22);
+        }
+    }
+}
+
+// 后台预渲染下一页到 8MB PSRAM 画布，让下次翻页实现 0ms 绘制 + ~250ms 瞬时推屏
+static void prerender_next_page() {
+    g_prerender_valid = false;
+    if (!g_next_canvas_ok || g_screen != SCR_READING || g_reader_menu_open) return;
+    int np = g_page + 1;
+    if (np >= (int)g_pages.size()) return;
+    bool has_img = false;
+    if (render_page_into(next_canvas, np, false, has_img)) {
+        g_prerender_valid = true;
+        g_prerender_book = g_cur_book.bookId;
+        g_prerender_ch = g_ch_idx;
+        g_prerender_page = np;
+        g_prerender_dark = g_v2.dark_mode;
+    }
+}
+
+// 渲染第 g_page 页
+static void render_page(epd_mode_t mode, bool wait) {
+    bool has_img = false;
+    if (!render_page_into(canvas, g_page, true, has_img)) {
+        if (!g_pages.empty()) render_page_into(canvas, g_page, true, has_img);
+    }
+    draw_reader_quick_menu();
+    draw_popup_menu();
+    epd_mode_t real_mode = (has_img && mode == epd_mode_t::epd_fastest) ? epd_mode_t::epd_fast : mode;
+    if (wait) epd_flush(real_mode); else epd_flush_async(real_mode);
+    if (!g_reader_menu_open) prerender_next_page();
+}
+
+// 翻页：优先命中 PSRAM 预渲染画布（0ms 绘制 + epd_fastest 瞬时推屏）；平时翻页零联网极度省电
+static void turn_page(int delta) {
+    if (g_screen != SCR_READING || g_pages.empty()) return;
+    if (g_reader_menu_open) {
+        g_reader_menu_open = false;
+        render_page(epd_mode_t::epd_fast, true);
+        return;
+    }
+    int np = g_page + delta;
+    if (np >= (int)g_pages.size()) {
+        if (g_ch_idx + 1 < (int)g_chapters.size()) {
+            invalidate_prerender();
+            open_chapter(g_ch_idx + 1);
+            return;
+        }
+        if (g_page == (int)g_pages.size() - 1) return;
+        np = g_pages.size() - 1;
+    } else if (np < 0) {
+        if (g_ch_idx > 0) {
+            invalidate_prerender();
+            open_chapter(g_ch_idx - 1);
+            return;
+        }
+        if (g_page == 0) return;
+        np = 0;
+    }
+
+    g_page = np;
+    g_fast_count++;
+    g_last_auto_turn_ms = millis();
+    g_pending_sync = true; // 记为本地新进度，退出/休眠时统一短连推云端（翻页过程 0 联网）
+
+    bool do_full = (g_fast_count % max(5, g_v2.full_refresh_every) == 0);
+    epd_mode_t mode = do_full ? epd_mode_t::epd_quality : epd_mode_t::epd_fastest;
+
+    unsigned long t0 = millis();
+    // 命中 PSRAM 预渲染缓存：直接 0ms 推屏！
+    if (delta == 1 && g_prerender_valid && g_next_canvas_ok &&
+        g_prerender_book == g_cur_book.bookId &&
+        g_prerender_ch == g_ch_idx &&
+        g_prerender_page == g_page &&
+        g_prerender_dark == g_v2.dark_mode) {
+        M5.Display.setEpdMode(mode);
+        while (M5.Display.displayBusy()) delay(1);
+        next_canvas.pushSprite(0, 0);
+        unsigned long t1 = millis();
+        progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
+        prerender_next_page();
+        Serial.printf("[翻页-PSRAM秒刷] %d/%d 推屏 %lu ms (预渲染已备好)\n",
+                      g_page + 1, (int)g_pages.size(), t1 - t0);
+        return;
+    }
+
+    render_page(mode, false);
+    unsigned long t1 = millis();
+    progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
+    Serial.printf("[翻页] %d/%d 渲染+推送 %lu ms\n", g_page + 1, (int)g_pages.size(), t1 - t0);
+}
+
+// ---------- v2 阅读与设备设置面板（功能 3~9 一屏全集成） ----------
+static void draw_seg_pills_v2(int x, int y, const char* const* opts, int count, int active_idx, int pw, int gap) {
+    int cx = x;
+    for (int i = 0; i < count; i++) {
+        if (i == active_idx) {
+            canvas.fillRoundRect(cx, y, pw, 40, 20, COL_V2_BLACK);
+            drawUIWhiteOnBlack(opts[i], cx + (pw - textWidthUI(opts[i])) / 2, y + 4);
+        } else {
+            canvas.fillRoundRect(cx, y, pw, 40, 20, COL_V2_WHITE);
+            canvas.drawRoundRect(cx, y, pw, 40, 20, COL_V2_LIGHT_GRAY);
+            drawUIGray(opts[i], cx + (pw - textWidthUI(opts[i])) / 2, y + 4, 95);
+        }
+        cx += pw + gap;
+    }
+}
+
+static void render_settings() {
+    g_screen = SCR_SETTINGS;
+    canvas.fillSprite(COL_V2_WHITE);
+
+    drawUIBold("‹ 返回阅读", 24, 20);
+    String title = "阅读与设备设置";
+    drawUIGray(title, SCREEN_W - 28 - textWidthUI(title), 20, 95);
+    canvas.drawFastHLine(24, 68, SCREEN_W - 48, COL_V2_LIGHT_GRAY);
+
+    // 分组 1：显示与刷新（功能 3、4）
+    int y = 86;
+    drawUIGray("显示与刷新", 28, y, 145);
+    y += 40;
+    canvas.drawRoundRect(24, y, SCREEN_W - 48, 148, 14, COL_V2_LIGHT_GRAY);
+    drawUI("深色模式（黑底白字）", 44, y + 20);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 22, g_v2.dark_mode);
+    canvas.drawFastHLine(44, y + 72, SCREEN_W - 88, COL_V2_LIGHT_GRAY);
+    drawUI("全刷间隔", 44, y + 94);
+    static const char* FR_OPTS[4] = { "5", "10", "15", "20" };
+    int fr_idx = (g_v2.full_refresh_every == 5) ? 0 : (g_v2.full_refresh_every == 15) ? 2 : (g_v2.full_refresh_every == 20) ? 3 : 1;
+    draw_seg_pills_v2(200, y + 90, FR_OPTS, 4, fr_idx, 70, 8);
+
+    // 分组 2：交互与握持（功能 5、6、7）
+    y += 172;
+    drawUIGray("交互与握持", 28, y, 145);
+    y += 40;
+    canvas.drawRoundRect(24, y, SCREEN_W - 48, 222, 14, COL_V2_LIGHT_GRAY);
+    drawUI("翻页习惯", 44, y + 20);
+    static const char* HAND_OPTS[2] = { "右手", "左手" };
+    draw_seg_pills_v2(314, y + 18, HAND_OPTS, 2, g_v2.left_hand_mode ? 1 : 0, 90, 10);
+    canvas.drawFastHLine(44, y + 74, SCREEN_W - 88, COL_V2_LIGHT_GRAY);
+    drawUI("自动翻页", 44, y + 94);
+    static const char* AUTO_OPTS[4] = { "关", "6s", "10s", "15s" };
+    int at_idx = (g_v2.auto_turn_sec == 6) ? 1 : (g_v2.auto_turn_sec == 10) ? 2 : (g_v2.auto_turn_sec == 15) ? 3 : 0;
+    draw_seg_pills_v2(200, y + 90, AUTO_OPTS, 4, at_idx, 70, 8);
+    canvas.drawFastHLine(44, y + 148, SCREEN_W - 88, COL_V2_LIGHT_GRAY);
+    drawUI("180° 倒握自动旋转", 44, y + 168);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 170, g_v2.auto_rotate_180);
+
+    // 分组 3：外设与锁屏（功能 8、9）
+    y += 246;
+    drawUIGray("外设与锁屏", 28, y, 145);
+    y += 40;
+    canvas.drawRoundRect(24, y, SCREEN_W - 48, 156, 14, COL_V2_LIGHT_GRAY);
+    drawUI("蓝牙翻页器（BLE）", 44, y + 20);
+    draw_v2_switch(canvas, SCREEN_W - 102, y + 22, g_v2.ble_pager_enabled);
+    canvas.drawFastHLine(44, y + 76, SCREEN_W - 88, COL_V2_LIGHT_GRAY);
+    drawUI("锁屏画面", 44, y + 98);
+    static const char* LOCK_OPTS[2] = { "书封面", "自选图" };
+    draw_seg_pills_v2(250, y + 94, LOCK_OPTS, 2, g_v2.custom_lock_img ? 1 : 0, 120, 12);
+
+    String tip = "锁屏自选图读取 SD /pic/ 目录";
+    drawUIGray(tip, (SCREEN_W - textWidthUI(tip)) / 2, SCREEN_H - 56, 145);
+
+    epd_flush(epd_mode_t::epd_fast);
+    if (g_touch_q) xQueueReset(g_touch_q);
+}
+
+static void handle_settings_touch(int x, int y) {
+    // 顶部返回阅读
+    if (y < 76) {
+        g_screen = SCR_READING;
+        g_reader_menu_open = false;
+        invalidate_prerender();
+        render_page(epd_mode_t::epd_quality, true);
+        return;
+    }
+    bool changed = false;
+    // 分组 1 (y=126..274)
+    if (y >= 126 && y < 198) {
+        g_v2.dark_mode = !g_v2.dark_mode;
+        changed = true;
+    } else if (y >= 198 && y <= 274 && x >= 190) {
+        int idx = constrain((x - 200) / 78, 0, 3);
+        const int vals[4] = { 5, 10, 15, 20 };
+        g_v2.full_refresh_every = vals[idx];
+        changed = true;
+    }
+    // 分组 2 (y=338..560)
+    else if (y >= 338 && y < 412 && x >= 300) {
+        g_v2.left_hand_mode = (x >= 410);
+        changed = true;
+    } else if (y >= 412 && y < 486 && x >= 190) {
+        int idx = constrain((x - 200) / 78, 0, 3);
+        const int vals[4] = { 0, 6, 10, 15 };
+        g_v2.auto_turn_sec = vals[idx];
+        g_last_auto_turn_ms = millis();
+        changed = true;
+    } else if (y >= 486 && y <= 560) {
+        g_v2.auto_rotate_180 = !g_v2.auto_rotate_180;
+        changed = true;
+    }
+    // 分组 3 (y=624..780)
+    else if (y >= 624 && y < 700) {
+        g_v2.ble_pager_enabled = !g_v2.ble_pager_enabled;
+        ble_pager_set_enabled(g_v2.ble_pager_enabled);
+        changed = true;
+    } else if (y >= 700 && y <= 780 && x >= 240) {
+        g_v2.custom_lock_img = (x >= 376);
+        changed = true;
+    }
+
+    if (changed) {
+        v2_settings_save();
+        invalidate_prerender();
+        render_settings();
+    }
+}
+
+// ---------- 版式设置（阅读页内进入：字体 + 行距/段距/首行缩进，选中即重排实时看效果） ----------
+static std::vector<String> g_fonts; // /font/*.bin 全路径
+#define LAYOUT_ROW_H  44   // 版式设置项行高（行距/段距/首行缩进 3 行）
+#define FONT_LIST_Y0 (96 + 3 * LAYOUT_ROW_H + 16) // 字体列表起始 y（3 设置行 + 分隔线）
+#define FONT_ROW_H    48
+
+// 档位标签（UI 显示用）
+static const char* LINE_SPACING_NAMES[] = { "紧凑", "标准", "宽松" };
+static const char* PARA_GAP_NAMES[]     = { "无", "四分之一行", "半行" };
+static const char* PARA_INDENT_NAMES[]  = { "无", "1 字符", "2 字符" };
+
+// 画一个黑色胶囊按钮（选中实心黑底，未选空心框，无文字标签——用户点胶囊直觉选档）
+static void draw_capsule(int x, int y, int w, bool selected) {
+    const int H = 32;
+    if (selected) {
+        canvas.fillRoundRect(x, y, w, H, H / 2, TFT_BLACK); // 实心黑底
+    } else {
+        canvas.drawRoundRect(x, y, w, H, H / 2, TFT_BLACK); // 空心框
+        canvas.drawRoundRect(x + 1, y + 1, w - 2, H - 2, H / 2 - 1, TFT_BLACK); // 加粗边框
+    }
+}
+
+// 版式页状态（改完不实时退出，点 × 才重排回阅读页）
+static bool g_layout_dirty = false; // 有未保存的改动
+
+// 字体列表预览页缓存：整屏 565 位图存 SD，key=字体清单+当前字体+版式三档（换字体/换选择/改版式自动失效）
+#define FONT_PAGE_IMG "/weread/cache/fontpage.bin"
+#define FONT_PAGE_KEY "/weread/cache/fontpage.key"
+
+static String fontpage_key() {
+    String k = "v3|" + g_read_font_path + "|" + String(g_line_spacing) + "|" + String(g_para_gap_mode) + "|" + String(g_para_indent) + "|";
+    for (auto& f : g_fonts) { k += f; k += ';'; }
+    return k;
+}
+
+static bool fontpage_try_load(const String& key) {
+    if (!storage_sd_ok()) return false;
+    File kf = SD.open(FONT_PAGE_KEY, "r");
+    if (!kf) return false;
+    String old = kf.readString(); kf.close();
+    if (old != key) return false; // 字体清单或当前选择变了 → 失效
+    File f = SD.open(FONT_PAGE_IMG, "r");
+    if (!f) return false;
+    const size_t BYTES = (size_t)SCREEN_W * SCREEN_H * 2;
+    uint16_t* buf = (uint16_t*)heap_caps_malloc(BYTES, MALLOC_CAP_SPIRAM);
+    if (!buf) { f.close(); return false; }
+    size_t n = f.read((uint8_t*)buf, BYTES);
+    f.close();
+    if (n != BYTES) { heap_caps_free(buf); return false; }
+    canvas.pushImage(0, 0, SCREEN_W, SCREEN_H, buf);
+    heap_caps_free(buf);
+    epd_flush(epd_mode_t::epd_quality);
+    if (g_touch_q) xQueueReset(g_touch_q);
+    Serial.println("[字体] 预览页缓存命中");
+    return true;
+}
+
+static void fontpage_save(const String& key) {
+    if (!storage_sd_ok()) return;
+    const size_t BYTES = (size_t)SCREEN_W * SCREEN_H * 2;
+    uint16_t* buf = (uint16_t*)heap_caps_malloc(BYTES, MALLOC_CAP_SPIRAM);
+    if (!buf) return;
+    canvas.readRect(0, 0, SCREEN_W, SCREEN_H, buf);
+    File f = SD.open(FONT_PAGE_IMG, "w");
+    if (f) { f.write((uint8_t*)buf, BYTES); f.close(); }
+    heap_caps_free(buf);
+    File kf = SD.open(FONT_PAGE_KEY, "w");
+    if (kf) { kf.print(key); kf.close(); }
+    Serial.println("[字体] 预览页已缓存");
+}
+
+static void render_fonts() {
+    // 预览要逐个加载十几款字体（几秒），先给个即时反馈
+    canvas.fillSprite(TFT_WHITE);
+    drawUI("加载字体预览...", 24, 400);
+    epd_flush(epd_mode_t::epd_fast);
+
+    canvas.fillSprite(TFT_WHITE);
+    drawUI("版式", 20, 16);
+    // 右上角 × 关闭按钮（点 × 才重排回阅读页，改设置不实时退出）
+    drawUI("×", SCREEN_W - 40, 12);
+    // 状态栏（开关⏻+WiFi+电量 最右，× 在图标左边）
+    int fsx = SCREEN_W - 60;
+    fsx -= draw_battery_icon(fsx - 36, 10) + 10;
+    fsx -= draw_wifi_icon(fsx - 28, 12) + 10;
+    drawUI("⏻", fsx - 24, 10);
+
+    // ---- 版式三行（行距/段距/首行缩进）：黑色胶囊样式（无文字标签） ----
+    int y = 96;
+    auto layout_row = [&](const char* label, int val) {
+        drawUI(label, 24, y + 4);
+        // 三个胶囊横排（每个 100px 宽，间距 8px）
+        int cx = SCREEN_W - 24 - 3 * 100 - 2 * 8;
+        for (int i = 0; i < 3; i++) {
+            draw_capsule(cx, y, 100, i == val);
+            cx += 100 + 8;
+        }
+        y += LAYOUT_ROW_H;
+    };
+    layout_row("行间距", g_line_spacing);
+    layout_row("段间距", g_para_gap_mode);
+    layout_row("首行缩进", g_para_indent);
+
+    // 分隔线
+    canvas.drawFastHLine(24, y + 4, SCREEN_W - 48, TFT_BLACK);
+    y += 16;
+
+    // ---- 字体列表 ----
+    EdcFont preview; // 预览专用：逐个加载画行，内存只驻留这一个
+    for (size_t i = 0; i < g_fonts.size() && y < SCREEN_H - 60; i++) {
+        String name = g_fonts[i];
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) name = name.substring(slash + 1);
+        bool cur = (g_fonts[i] == g_read_font_path);
+        if (cur) drawUI("√", 24, y);
+        if (cur) {
+            drawRead(name, 60, y); // 当前正文字体已加载，直接用
+        } else if (preview.load(g_fonts[i].c_str())) {
+            drawTextFont(preview, name, 60, y);
+        } else {
+            drawUI(name + "（加载失败）", 60, y);
+        }
+        y += FONT_ROW_H;
+    }
+    // 弹出菜单（最后画，覆盖在内容上）
+    draw_popup_menu();
+    epd_flush(epd_mode_t::epd_quality);
+    if (g_touch_q) xQueueReset(g_touch_q);
+}
+
+static void show_fonts() {
+    g_fonts.clear();
+    File dir = SD.open("/font");
+    if (dir) {
+        File e;
+        while ((e = dir.openNextFile())) {
+            if (!e.isDirectory()) {
+                String n = e.name(); // 注意：e.name() 返回的是裸文件名（不带目录！）
+                if (n.endsWith(".bin") && !n.startsWith("._")) // 过滤 macOS 元数据文件
+                    g_fonts.push_back("/font/" + n); // 存完整路径，load 才不会失败
+            }
+            e.close();
+        }
+        dir.close();
+    }
+    std::sort(g_fonts.begin(), g_fonts.end());
+    Serial.printf("[字体] 发现 %d 个\n", g_fonts.size());
+    g_screen = SCR_FONT;
+    // 预览页整屏缓存：字体清单+当前选择没变就直接出图（省几秒逐字体渲染）
+    String key = fontpage_key();
+    if (!fontpage_try_load(key)) {
+        render_fonts();
+        fontpage_save(key);
+    }
+}
+
+// 返回阅读页并重绘当前页（字体没变时也可用来退出字体页）
+static void back_to_reading() {
+    g_screen = SCR_READING;
+    render_page(epd_mode_t::epd_quality, true);
+    if (g_touch_q) xQueueReset(g_touch_q);
+}
+
+static void apply_font(int i) {
+    invalidate_prerender();
+    Serial.println("[字体] 切换 → " + g_fonts[i]);
+    if (g_read_font.load(g_fonts[i].c_str()) && g_read_font.fontHeight() > 8 && g_read_font.fontHeight() < 200) {
+        g_read_font_path = g_fonts[i];
+        config_set("font", g_fonts[i]);
+        Serial.printf("[字体] 已切换，字高=%d，重新分页\n", g_read_font.fontHeight());
+    } else {
+        Serial.println("[字体] 加载失败/字高异常，保持原字体");
+        g_read_font.load(g_read_font_path.c_str()); // 回滚到原字体（load 失败后对象状态可能脏）
+        screen_msg("字体加载失败", g_fonts[i].substring(g_fonts[i].lastIndexOf('/') + 1));
+        delay(1500);
+    }
+    // 正文字体变化 → 版式变化，重新分页并立即回阅读页看效果
+    paginate_current();
+    g_page = constrain(g_page, 0, (int)g_pages.size() - 1);
+    back_to_reading();
+}
+
+// ---------- 目录屏（正文左上角点章节名进入；顶部返回正文，底部翻页） ----------
+static int g_toc_page = 0;
+#define TOC_LIST_Y0 120
+
+static int toc_row_h() { return ui_line_h() + 10; }
+static int toc_per_page() { return (SCREEN_H - TOC_LIST_Y0 - 70) / toc_row_h(); }
+
+static void render_toc() {
+    canvas.fillSprite(TFT_WHITE);
+    drawUI("目录", 20, 16);
+    drawUI(truncate_px(g_cur_book.title, 240), 110, 16);
+    // 状态栏（开关⏻+WiFi+电量 最右，"返回"在图标左边）
+    int tsx = SCREEN_W - 20 - textWidthUI("返回") - 8;
+    tsx -= draw_battery_icon(tsx - 36, 10) + 10;
+    tsx -= draw_wifi_icon(tsx - 28, 12) + 10;
+    drawUI("⏻", tsx - 24, 10);
+    drawUI("返回", SCREEN_W - 20 - textWidthUI("返回"), 16);
+
+    int per = toc_per_page();
+    int total_pages = max(1, ((int)g_chapters.size() + per - 1) / per);
+    g_toc_page = constrain(g_toc_page, 0, total_pages - 1);
+    int start = g_toc_page * per;
+    int end = min(start + per, (int)g_chapters.size());
+    int y = TOC_LIST_Y0, lh = toc_row_h();
+    for (int i = start; i < end; i++) {
+        String line = (i == g_ch_idx ? "→ " : "  ") + truncate_px(g_chapters[i].title, 420);
+        drawUI(line, 24, y);
+        y += lh;
+    }
+
+    // 底部：上一页 / 页码 / 下一页
+    drawUI("上一页", 24, SCREEN_H - 44);
+    String pg = String(g_toc_page + 1) + "/" + String(total_pages);
+    drawUI(pg, (SCREEN_W - textWidthUI(pg)) / 2, SCREEN_H - 44);
+    drawUI("下一页", SCREEN_W - 24 - textWidthUI("下一页"), SCREEN_H - 44);
+    // 弹出菜单（最后画，覆盖在内容上）
+    draw_popup_menu();
+    epd_flush_async(epd_mode_t::epd_fast); // 菜单页用快刷+不阻塞：翻目录时保持点按响应
+    // 不重置触摸队列：渲染期间点的会排队补处理（长目录翻页不再"点了没反应"）
+}
+
+static void show_toc() {
+    if (g_chapters.empty()) return;
+    g_toc_page = g_ch_idx / toc_per_page(); // 跳到当前章所在页
+    g_screen = SCR_TOC;
+    render_toc();
+    if (g_touch_q) xQueueReset(g_touch_q); // 仅进入时清一次（防上个界面的残留点按）
+}
+
+static void handle_toc_touch(int x, int y) {
+    // 弹出菜单打开时：优先处理菜单项（点菜单外关闭）
+    if (handle_popup_menu_touch(x, y)) {
+        render_toc(); // 重绘（关菜单或执行菜单项后）
+        return;
+    }
+    // 右上角状态栏图标区域（y<50, x>SCREEN_W-120）：弹出菜单
+    if (y < 50 && x > SCREEN_W - 120) {
+        g_popup_menu_open = !g_popup_menu_open;
+        render_toc();
+        return;
+    }
+    if (y < 70) { back_to_reading(); return; } // 顶部：返回正文
+    if (y > SCREEN_H - 70) {                   // 底部：翻页
+        int total_pages = max(1, ((int)g_chapters.size() + toc_per_page() - 1) / toc_per_page());
+        g_toc_page = constrain(g_toc_page + ((x < SCREEN_W / 2) ? -1 : 1), 0, total_pages - 1);
+        render_toc();
+        return;
+    }
+    if (y < TOC_LIST_Y0) return;
+    int row = (y - TOC_LIST_Y0) / toc_row_h();
+    int idx = g_toc_page * toc_per_page() + row;
+    if (row < toc_per_page() && idx < (int)g_chapters.size()) {
+        Serial.printf("[触摸] 目录选章 %d. %s\n", idx + 1, g_chapters[idx].title.c_str());
+        open_chapter(idx);
+    }
+}
+
+// ---------- 触摸 ----------
+static void handle_shelf_touch(int x, int y) {
+    // 弹出菜单打开时：优先处理菜单项（点菜单外关闭）
+    if (handle_popup_menu_touch(x, y)) {
+        show_shelf(true); // 重绘（关菜单或执行菜单项后）
+        return;
+    }
+    // 右上角状态栏图标区域（y<50, x>SCREEN_W-120）：弹出菜单
+    if (y < 50 && x > SCREEN_W - 120) {
+        g_popup_menu_open = !g_popup_menu_open;
+        show_shelf(true);
+        return;
+    }
+    // 底部翻页区
+    if (y > SCREEN_H - 70) {
+        g_shelf_page += (x < SCREEN_W / 2) ? -1 : 1;
+        show_shelf(true);
+        Serial.printf("[触摸] 书架翻页 → %d\n", g_shelf_page + 1);
+        return;
+    }
+    // 行 → 书籍详情
+    int row = (y - 60) / shelf_row_h();
+    int idx = g_shelf_page * SHELF_PER_PAGE + row;
+    if (row < SHELF_PER_PAGE && idx < (int)g_shelf.size()) {
+        Serial.printf("[触摸] 详情 %d. %s\n", idx + 1, g_shelf[idx].title.c_str());
+        open_book_detail(idx);
+    }
+}
+
+static void handle_book_touch(int x, int y) {
+    if (handle_popup_menu_touch(x, y)) {
+        render_book_detail();
+        return;
+    }
+    // 顶部栏：左侧「‹ 书架」，右侧状态栏菜单
+    if (y < 70) {
+        if (x < 160) { Serial.println("[触摸] 返回书架"); show_shelf(); return; }
+        if (x > SCREEN_W - 140) { g_popup_menu_open = !g_popup_menu_open; render_book_detail(); return; }
+    }
+    // 主次胶囊按钮区 (y=356..420)
+    if (y >= 346 && y <= 430) {
+        if (x >= 20 && x <= 296)  { Serial.println("[触摸] 继续阅读"); continue_reading(); return; }
+        if (x >= 300 && x <= 520) {
+            if (book_download_done(g_cur_book.bookId, g_chapters.size())) {
+                Serial.println("[触摸] 已缓存，忽略重复下载");
+                return;
+            }
+            Serial.println("[触摸] 下载整本");
+            download_all();
+            return;
+        }
+    }
+    // 功能选项圆角卡 (y=446..558)
+    if (y >= 446 && y < 502) {
+        Serial.println("[触摸] 详情进目录");
+        show_toc();
+        return;
+    }
+    if (y >= 502 && y <= 564) {
+        bool now = !book_img_off(g_cur_book.bookId);
+        book_img_off_set(g_cur_book.bookId, now);
+        Serial.printf("[触摸] 插图开关 → %s\n", now ? "关" : "开");
+        render_book_detail();
+        return;
+    }
+}
+
+static void handle_reading_touch(const TouchPoint& pt) {
+    int x = pt.x, y = pt.y;
+
+    // 1. 水平滑动手势翻页（仅菜单关闭时生效，左右手直觉一致）
+    if (pt.is_swipe && !g_reader_menu_open) {
+        g_center_tap_pending = false;
+        turn_page(pt.dx < 0 ? 1 : -1);
+        return;
+    }
+
+    // 2. 沉浸式阅读快捷菜单打开时的交互
+    if (g_reader_menu_open) {
+        g_center_tap_pending = false;
+        // 顶部返回栏 (y < 76)
+        if (y < 76) {
+            if (x < 140) {
+                g_reader_menu_open = false;
+                if (storage_sd_ok()) SD.remove("/weread/state.json");
+                show_shelf();
+                return;
+            }
+            if (x >= SCREEN_W - 204 && x < SCREEN_W - 108) {
+                // 一键切换夜间/日间模式
+                g_v2.dark_mode = !g_v2.dark_mode;
+                v2_settings_save();
+                invalidate_prerender();
+                render_page(epd_mode_t::epd_quality, true);
+                return;
+            }
+            if (x >= SCREEN_W - 108) {
+                // 手动全刷清残影 + 主动双向同步一次
+                g_reader_menu_open = false;
+                invalidate_prerender();
+                render_page(epd_mode_t::epd_quality, true);
+                sync_with_cloud(true, true);
+                return;
+            }
+            return;
+        }
+        // 底部快捷菜单卡 (y >= SCREEN_H - 244)
+        int my = SCREEN_H - 244;
+        if (y >= my) {
+            // 第 1 行：上章 / 下章
+            if (y < my + 90) {
+                if (x < 150 && g_ch_idx > 0) {
+                    g_reader_menu_open = false;
+                    invalidate_prerender();
+                    open_chapter(g_ch_idx - 1);
+                } else if (x > SCREEN_W - 150 && g_ch_idx + 1 < (int)g_chapters.size()) {
+                    g_reader_menu_open = false;
+                    invalidate_prerender();
+                    open_chapter(g_ch_idx + 1);
+                }
+                return;
+            }
+            // 第 2 行：4 个大按钮（目录 / 版式 / 自动翻 / 设置）
+            int col = constrain((x - 24) * 4 / (SCREEN_W - 48), 0, 3);
+            if (col == 0) { g_reader_menu_open = false; show_toc(); return; }
+            if (col == 1) { g_reader_menu_open = false; show_fonts(); return; }
+            if (col == 2) {
+                g_v2.auto_turn_sec = (g_v2.auto_turn_sec > 0) ? 0 : 10;
+                g_last_auto_turn_ms = millis();
+                v2_settings_save();
+                g_reader_menu_open = false;
+                render_page(epd_mode_t::epd_fast, true);
+                return;
+            }
+            if (col == 3) { g_reader_menu_open = false; render_settings(); return; }
+            return;
+        }
+        // 点击中间正文空白区：收起菜单
+        g_reader_menu_open = false;
+        render_page(epd_mode_t::epd_fast, true);
+        return;
+    }
+
+    // 3. 顶部栏点击：左半进目录
+    if (y < 64 && x < 260) {
+        g_center_tap_pending = false;
+        show_toc();
+        return;
+    }
+
+    // 4. 非对称单手翻页热区 + 中间区域（单击呼出菜单 / 双击立刻休眠！）
+    int left_end  = g_v2.left_hand_mode ? (SCREEN_W * 55 / 100) : (SCREEN_W * 25 / 100);
+    int right_beg = g_v2.left_hand_mode ? (SCREEN_W * 75 / 100) : (SCREEN_W * 45 / 100);
+
+    bool in_center = (x >= left_end && x <= right_beg && y >= 180 && y <= SCREEN_H - 180);
+    if (in_center) {
+        unsigned long now = millis();
+        if (g_center_tap_pending && (now - g_center_tap_ms) <= 420) {
+            // 双击中间 → 立刻进入休眠！
+            g_center_tap_pending = false;
+            Serial.println("[触摸] 双击中间，立刻进入休眠");
+            enter_sleep();
+            return;
+        }
+        // 记录第一击，420ms 内无第二击则在 loop() 中呼出菜单
+        g_center_tap_pending = true;
+        g_center_tap_ms = now;
+        return;
+    }
+
+    g_center_tap_pending = false;
+    bool go_next = g_v2.left_hand_mode ? (x < left_end) : (x >= right_beg || y > SCREEN_H - 180);
+    turn_page(go_next ? 1 : -1);
+}
+
+static void handle_font_touch(int x, int y) {
+    // 右上角 × 关闭按钮（优先级最高，避免被弹出菜单区域覆盖）
+    if (y < 60 && x > SCREEN_W - 60) {
+        if (g_layout_dirty) {
+            layout_apply(); // 有改动才重排
+            g_layout_dirty = false;
+        }
+        back_to_reading();
+        return;
+    }
+    // 弹出菜单打开时：优先处理菜单项（点菜单外关闭）
+    if (handle_popup_menu_touch(x, y)) {
+        render_fonts(); // 重绘（关菜单或执行菜单项后）
+        return;
+    }
+    // 右上角状态栏图标区域（y<50, x>SCREEN_W-120，但排除 × 区域）：弹出菜单
+    if (y < 50 && x > SCREEN_W - 120 && x <= SCREEN_W - 60) {
+        g_popup_menu_open = !g_popup_menu_open;
+        render_fonts();
+        return;
+    }
+    if (y < 60) return; // 顶部其它区域忽略（防误触）
+
+    // 版式三行（行距/段距/首行缩进）：黑色胶囊点选
+    if (y >= 96 && y < 96 + 3 * LAYOUT_ROW_H) {
+        int row = (y - 96) / LAYOUT_ROW_H;
+        int* val = (row == 0) ? &g_line_spacing : (row == 1) ? &g_para_gap_mode : &g_para_indent;
+        // 三个胶囊横排（每个 100px 宽，间距 8px）
+        int cx = SCREEN_W - 24 - 3 * 100 - 2 * 8;
+        for (int i = 0; i < 3; i++) {
+            if (x >= cx && x < cx + 100) {
+                if (*val != i) {
+                    *val = i;
+                    g_layout_dirty = true; // 标记有改动（×时重排）
+                    render_fonts(); // 重绘版式页（刷新胶囊选中态）
+                }
+                return;
+            }
+            cx += 100 + 8;
+        }
+        return;
+    }
+
+    // 字体列表
+    if (y < FONT_LIST_Y0) return; // 分隔线区域忽略
+    int row = (y - FONT_LIST_Y0) / FONT_ROW_H;
+    if (row >= 0 && row < (int)g_fonts.size()) {
+        apply_font(row); // 换字体立即重排（字体变化必须重排才能看效果）
+    }
+}
+
+// ---------- 书架页"登录"入口：登录成功后重新拉书架 ----------
+static void shelf_relogin() {
+    if (do_qr_login()) {
+        String err;
+        net_lock(); // g_shelf 重写与后台任务读取互斥
+        g_shelf.clear();
+        bool ok = weread_api::getBookshelf(g_shelf, err) && !g_shelf.empty();
+        net_unlock();
+        if (ok) {
+            Serial.printf("[书架] %d 本\n", g_shelf.size());
+            sort_shelf_recent();
+        } else {
+            screen_msg("书架获取失败", err, "点按继续");
+            wait_tap(60000);
+        }
+    }
+    show_shelf();
+}
+
+// ---------- 串口配置写入 ----------
+// 通过串口发送一行 JSON 写配置文件（SD 优先），格式：
+//   CFG {"wifi_ssid":"..","wifi_pass":"..","wr_vid":"..","wr_skey":"..","wr_rt":"..","api_key":""}
+static bool try_serial_config() {
+    if (!Serial.available()) return false;
+    String line = Serial.readStringUntil('\n');
+    line.trim();
+    if (!line.startsWith("CFG ")) return false;
+    String json = line.substring(4);
+    File f = open_config_write();
+    if (!f) { Serial.println("[cfg] 写入失败"); return false; }
+    f.print(json); f.close();
+    Serial.println("[cfg] 已写入配置文件，重新加载...");
+    return WR.loadConfig();
+}
+
+// 拉正文进度屏：接口层每个阶段（reader/e_0/e_1/e_3）打点触发
+// 注意：打点也可能来自后台预取任务（net_worker）——只有主任务拉取时才允许画屏，否则两个任务共画一张画布会崩
+static void chapter_stage_ui(const char* stage, int cur, int total) {
+    if (!g_stage_ui_ok) return;
+    canvas.fillSprite(TFT_WHITE);
+    drawUIBold("拉取正文...", 24, 180);
+    drawUI(truncate_px(g_title, 400), 24, 260);
+    // 简易进度条 + 阶段名
+    int bw = SCREEN_W - 48;
+    canvas.drawRect(24, 330, bw, 22, TFT_BLACK);
+    canvas.fillRect(26, 332, (int)((long)(bw - 4) * cur / total), 18, TFT_BLACK);
+    drawUI(String(stage) + "  " + cur + "/" + total, 24, 380);
+    epd_flush(epd_mode_t::epd_fast);
+}
+
+void setup() {
+    auto cfg = M5.config();
+    M5.begin(cfg);
+    Serial.begin(115200);
+    delay(500);
+    Serial.println("\n=== PaperS3 微信读书 ===");
+    // NVS 自愈：损坏/未初始化时擦除重建（否则 esp_wifi_init 报 4353，热点和联网全废）
+    {
+        esp_err_t nerr = nvs_flash_init();
+        if (nerr == ESP_ERR_NVS_NO_FREE_PAGES || nerr == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            Serial.printf("[nvs] 初始化失败(%d)，擦除重建\n", (int)nerr);
+            nvs_flash_erase();
+            nerr = nvs_flash_init();
+        }
+        Serial.printf("[nvs] init=%d\n", (int)nerr);
+    }
+    weread_api::chapter_stage_cb = chapter_stage_ui; // 拉正文进度打点 → 屏幕进度条
+
+    // mbedTLS 内存分配改走 PSRAM（DRAM 长期近满导致 mbedtls_ssl_setup -0x7F00，
+    // 简介/评论等请求因此发不出去；PSRAM 8MB 足够。性能影响可忽略，失败回退内部）
+    mbedtls_platform_set_calloc_free(
+        [](size_t n, size_t size) -> void* {
+            void* p = heap_caps_malloc(n * size, MALLOC_CAP_SPIRAM);
+            if (!p) p = malloc(n * size);
+            if (p) memset(p, 0, n * size);
+            return p;
+        },
+        heap_caps_free);
+
+    M5.Display.setRotation(0); // 竖屏 540x960（rotation=2 倒置 180°，0 为正立阅读方向）
+    M5.Display.setEpdMode(epd_mode_t::epd_quality);
+    // 关键：EPD 必须先 clear + 全屏刷新一次，否则 frame buffer 是上电随机值
+    M5.Display.clear(TFT_WHITE);
+    M5.Display.display();
+    M5.Display.waitDisplay();
+    canvas.setColorDepth(16);
+    canvas.setPsram(true);
+    canvas.createSprite(SCREEN_W, SCREEN_H);
+    // 在 8MB PSRAM 中创建下一页预渲染双缓冲画布
+    next_canvas.setColorDepth(16);
+    next_canvas.setPsram(true);
+    g_next_canvas_ok = (next_canvas.createSprite(SCREEN_W, SCREEN_H) != nullptr);
+    Serial.printf("[PSRAM] 下一页预渲染画布: %s (剩余 PSRAM=%u KB)\n",
+                  g_next_canvas_ok ? "OK" : "降级直绘", (unsigned)(ESP.getFreePsram() / 1024));
+    // 首屏推迟到字体加载完之后（一次就好，不刷两遍）
+
+    // 触摸采集任务（10ms 高频，渲染/刷新期间也不丢点按）
+    g_touch_q = xQueueCreate(8, sizeof(TouchPoint));
+    xTaskCreatePinnedToCore(touch_task, "touch", 4096, NULL, 2, NULL, 1);
+
+    // USB 插入检测（GPIO5，UserDemo 同款）：接着 USB 时禁止自动休眠
+    gpio_reset_pin(GPIO_NUM_5);
+    gpio_set_direction(GPIO_NUM_5, GPIO_MODE_INPUT);
+
+    // 后台网络任务（预取下一章/相邻页封面/进度上传）与互斥锁
+    g_net_mtx = xSemaphoreCreateRecursiveMutex();
+    g_upload_q = xQueueCreate(4, sizeof(UploadJob));
+    g_prefetch_q = xQueueCreate(1, sizeof(PrefetchJob)); // 长度 1，配合 xQueueOverwrite 只留最新目标
+    g_coverpf_q = xQueueCreate(1, sizeof(int));
+    g_imgpre_q = xQueueCreate(1, sizeof(int));
+    xTaskCreatePinnedToCore(net_worker, "netjob", 12288, NULL, 1, NULL, 1);
+
+    // 探测 SD 卡；配置/缓存/字体都依赖它（storage 层配置优先 SD，缺失回退 SPIFFS）
+    // PaperS3 SD 用 SPI 模式：CS=47, SCK=39, MOSI=38, MISO=40
+    {
+        static SPIClass sdSPI(FSPI);
+        sdSPI.begin(39 /*SCK*/, 40 /*MISO*/, 38 /*MOSI*/, 47 /*CS*/);
+        if (SD.begin(47 /*CS*/, sdSPI, 40000000)) {
+            Serial.printf("[SD] 挂载成功(SPI) 容量 %llu MB 已用 %llu MB\n",
+                          SD.totalBytes() / 1048576, SD.usedBytes() / 1048576);
+            storage_note_sd(true);
+            SD.mkdir(SD_WEREAD_DIR);
+            SD.mkdir(SD_CACHE_DIR);
+            img_render::begin();
+        } else {
+            Serial.println("[SD] SPI 挂载失败（无卡或引脚/卡问题）");
+            storage_note_sd(false);
+        }
+    }
+
+    if (!SPIFFS.begin(true)) { screen_msg("SPIFFS 挂载失败"); Serial.println("SPIFFS fail"); return; }
+
+    // 先读配置，再加载双字体：UI 固定文楷（保证菜单永远可显示），正文用配置字体（失败回滚文楷）
+    WR.loadConfig();
+    layout_load();
+    v2_settings_load();
+    ble_pager_set_enabled(g_v2.ble_pager_enabled);
+    if (storage_sd_ok()) {
+        if (g_ui_font.load(UI_FONT_PATH)) {
+            Serial.printf("[font] UI %s 字高=%d\n", UI_FONT_PATH, g_ui_font.fontHeight());
+        } else {
+            Serial.println("[font] UI 字体加载失败（菜单将缺中文）");
+        }
+        g_read_font_path = WR.cfg_font.length() ? WR.cfg_font : String(UI_FONT_PATH);
+        if (!g_read_font.load(g_read_font_path.c_str()) ||
+            g_read_font.fontHeight() < 8 || g_read_font.fontHeight() > 200) {
+            Serial.println("[font] 正文字体加载失败/异常，回滚文楷");
+            g_read_font.load(UI_FONT_PATH);
+            g_read_font_path = UI_FONT_PATH;
+        }
+        Serial.printf("[font] 正文 %s 字高=%d\n", g_read_font_path.c_str(), g_read_font.fontHeight());
+    }
+    show_splash(); // 唯一一次首屏：图标+标题（字体已就绪）
+
+    // ---- WiFi 配置检查：只判 WiFi 是否配置（未登录走后面的扫码流程，不该回配网） ----
+    bool have_cfg = WR.wifi_ssid.length() > 0;
+    if (!have_cfg) {
+        Serial.println("[提示] 未配置 WiFi，5 秒内可串口发 CFG {...}");
+        unsigned long t0 = millis();
+        bool got = false;
+        while (millis() - t0 < 5000) {
+            if (try_serial_config() && WR.wifi_ssid.length()) {
+                got = true; break;
+            }
+            delay(50);
+        }
+        if (!got) run_provisioning_portal(screen_msg, "未配置 WiFi"); // 永不返回（成功后重启）
+    } else {
+        Serial.printf("[cfg] 已加载保存的配置 ssid=%s\n", WR.wifi_ssid.c_str());
+    }
+
+    splash_status("正在连接 WiFi...");
+    // v0.3.0：多账号扫描连接（扫到哪个已存 AP 连哪个）
+    if (!WR.connectWiFiMulti()) {
+        Serial.println("[错误] 所有已存 WiFi 都连不上");
+        // 离线模式：不进配网门户，直接进书架看缓存书（用户可点右上角手动重连/配网）
+        g_offline_mode = true;
+        screen_msg("WiFi 未连接", "显示已下载的书", "点右上角图标重连");
+        delay(1000); // 提示缩短：书架页已有"离线"标记+断开图标，不用长等
+    } else {
+        g_offline_mode = false;
+    }
+    if (!g_offline_mode) v2_rtc_sync_from_ntp(); // 校时并写入 PaperS3 BM8563 硬件 RTC
+
+    // 无登录态 → 直接扫码登录（有 WiFi 配置就不该回配网门户；离线模式跳过）
+    if (!g_offline_mode && !WR.hasValidCookie()) {
+        Serial.println("[login] 无登录态，进入扫码登录");
+        if (!do_qr_login()) {
+            screen_msg("登录未完成", "点按屏幕重启");
+            wait_tap(600000);
+            ESP.restart();
+        }
+    }
+
+    // 主动续期：wr_skey 是短效令牌（几小时过期），有 wr_rt 就能换新，不用天天扫码
+    if (!g_offline_mode && WR.hasValidCookie()) {
+        if (WR.tryRenew()) Serial.println("[cfg] 令牌已续期");
+        else Serial.println("[cfg] 续期失败（若书架也 401 才需要重扫）");
+    }
+
+    // ---- 拉书架（离线模式跳过，直接进书架看缓存书）----
+    if (!g_offline_mode) {
+        splash_status("正在加载书架...");
+        String err;
+        if (!weread_api::getBookshelf(g_shelf, err) || g_shelf.empty()) {
+            if (err.indexOf("-2012") >= 0) {
+                Serial.println("[login] cookie 过期(-2012)，先试 renewal 续期");
+                if (WR.tryRenew()) {
+                    err = "";
+                    splash_status("正在加载书架...");
+                    weread_api::getBookshelf(g_shelf, err); // 续期成功重拉
+                }
+            }
+            if (err.indexOf("-2012") >= 0) { // 续期也不行（wr_rt 死了）→ 扫码
+                Serial.println("[login] 续期失败，进入扫码登录");
+                if (do_qr_login()) {
+                    err = "";
+                    splash_status("正在加载书架...");
+                    if (!weread_api::getBookshelf(g_shelf, err) || g_shelf.empty()) {
+                        screen_msg("书架获取失败", err, "点按屏幕重启");
+                        wait_tap(600000);
+                        ESP.restart();
+                    }
+                } else {
+                    screen_msg("登录未完成", "点按屏幕重启");
+                    wait_tap(600000);
+                    ESP.restart();
+                }
+            } else if (err.length() || g_shelf.empty()) {
+                screen_msg("书架获取失败", err, "点按屏幕重启");
+                wait_tap(600000);
+                ESP.restart();
+            }
+        }
+    } else {
+        Serial.println("[离线] 跳过书架加载，显示已下载的书");
+        // 离线模式：扫描 SD 缓存目录，构造简易书架（只有已下载的书）
+        shelf_load_offline();
+    }
+    Serial.printf("[书架] %d 本%s\n", g_shelf.size(), g_offline_mode ? "（离线模式，只显示已下载）" : "");
+    if (!g_offline_mode) {
+        sort_shelf_recent();
+        shelf_cache_save(); // v0.3.0：在线拉书架成功后保存缓存（离线模式用）
+        for (size_t i = 0; i < g_shelf.size(); i++) // 排序后打印，串口序号与屏幕一致
+            Serial.printf("  %d. %s [%s] 进度%d%%\n", i + 1, g_shelf[i].title.c_str(), g_shelf[i].bookId.c_str(), g_shelf[i].progress);
+    }
+    if (g_touch_q) xQueueReset(g_touch_q); // 清掉启动期间的点按
+    if (!try_restore_reading()) show_shelf(); // 有睡眠标记则直接回上次阅读页
+    g_last_activity = millis();
+}
+
+void loop() {
+    // 触摸事件（由 touch_task 高频采集，翻页渲染/刷新期间也不丢）
+    TouchPoint pt;
+    if (g_touch_q && xQueueReceive(g_touch_q, &pt, 0)) {
+        g_last_activity = millis();
+        g_last_auto_turn_ms = millis();
+        switch (g_screen) {
+            case SCR_READING:  handle_reading_touch(pt); break;
+            case SCR_BOOK:     handle_book_touch(pt.x, pt.y); break;
+            case SCR_FONT:     handle_font_touch(pt.x, pt.y); break;
+            case SCR_TOC:      handle_toc_touch(pt.x, pt.y); break;
+            case SCR_SETTINGS: handle_settings_touch(pt.x, pt.y); break;
+            default:           handle_shelf_touch(pt.x, pt.y); break;
+        }
+    }
+
+    // 处理“单击中间呼出菜单”延迟确认（420ms 内无第二击则呼出菜单，否则已触发双击休眠）
+    if (g_center_tap_pending && g_screen == SCR_READING && (millis() - g_center_tap_ms > 420)) {
+        g_center_tap_pending = false;
+        g_reader_menu_open = true;
+        render_page(epd_mode_t::epd_fast, true);
+    }
+
+    // 功能 6：自动翻页定时器（仅沉浸阅读且菜单关闭时生效）
+    if (g_screen == SCR_READING && !g_reader_menu_open && g_v2.auto_turn_sec > 0 && !g_pages.empty()) {
+        if (millis() - g_last_auto_turn_ms >= (unsigned long)g_v2.auto_turn_sec * 1000UL) {
+            g_last_auto_turn_ms = millis();
+            g_last_activity = millis();
+            turn_page(1);
+        }
+    }
+
+    // 功能 7：180° 倒握自动旋转检测（BMI270 陀螺仪）
+    if (g_screen == SCR_READING && !g_reader_menu_open) {
+        int new_rot = v2_check_imu_rotation(g_cur_rotation);
+        if (new_rot >= 0) {
+            g_cur_rotation = new_rot;
+            M5.Display.setRotation(g_cur_rotation);
+            invalidate_prerender();
+            render_page(epd_mode_t::epd_quality, true);
+            Serial.printf("[IMU] 检测到 180° 倒握，旋转屏幕至 %d\n", g_cur_rotation);
+        }
+    }
+
+    // 功能 9：蓝牙翻页器轮询
+    if (g_screen == SCR_READING && g_v2.ble_pager_enabled) {
+        int ble_delta = ble_pager_poll_delta();
+        if (ble_delta != 0) {
+            g_last_activity = millis();
+            turn_page(ble_delta);
+        }
+    }
+
+    // 后台封面到位重绘：在书架页且整批预取结束、安稳 1.5s 后补一次渲染（每批最多一次）
+    if (g_shelf_cover_new) {
+        static unsigned long last_cr = 0;
+        if (g_screen != SCR_SHELF) g_shelf_cover_new = 0;
+        else if (millis() - g_shelf_cover_new > 1500 && millis() - last_cr > 8000) {
+            g_shelf_cover_new = 0;
+            last_cr = millis();
+            show_shelf(true);
+        }
+    }
+
+    // 串口指令
+    if (Serial.available()) {
+        g_last_activity = millis();
+        String line = Serial.readStringUntil('\n');
+        line.trim();
+        if (line.startsWith("CFG ")) {
+            File f = open_config_write();
+            if (f) { f.print(line.substring(4)); f.close(); Serial.println("[cfg] 已写入"); WR.loadConfig(); }
+            return;
+        }
+        // 翻页/返回/功能入口（串口等价触摸，调试用）
+        if (line == "n") { turn_page(1); return; }
+        if (line == "p") { turn_page(-1); return; }
+        if (line == "s") { show_shelf(); return; }
+        if (line == "t") { show_toc(); return; }
+        if (line == "set") { render_settings(); return; }
+        if (line == "dark") { g_v2.dark_mode = !g_v2.dark_mode; v2_settings_save(); invalidate_prerender(); render_page(epd_mode_t::epd_quality, true); return; }
+        if (line == "sync") { sync_with_cloud(true, true); return; }
+        if (line == "sleep") { enter_sleep(); return; }
+        if (line == "bench") {
+            unsigned long b0 = millis();
+            for (int k = 0; k < 5; k++) { turn_page(1); delay(350); }
+            Serial.printf("[BENCH] 连续翻 5 页总耗时 %lu ms\n", millis() - b0);
+            return;
+        }
+        if (line == "tp") { g_toc_page++; render_toc(); return; } // 目录下一页
+        if (line == "tm") { g_toc_page--; render_toc(); return; } // 目录上一页
+        if (line.startsWith("ts ")) { // 目录选章 N(1 起)
+            int i = line.substring(3).toInt();
+            if (i >= 1 && i <= (int)g_chapters.size()) open_chapter(i - 1);
+            return;
+        }
+        if (line == "dl") { download_all(); return; } // 下载整本（测试用）
+        if (line == "sp") { g_shelf_page++; show_shelf(true); return; }  // 书架下一页
+        if (line == "sm") { g_shelf_page--; show_shelf(true); return; }  // 书架上一页
+        if (line == "wifi") { run_provisioning_portal(screen_msg, ""); return; } // 进配网门户
+        if (line == "login") { shelf_relogin(); return; }                        // 进扫码登录
+        if (line.startsWith("netdiag")) { // 分层网络诊断：不发 cookie，不打印用户内容
+            int rounds = line.substring(7).toInt();
+            if (rounds <= 0) rounds = 6;
+            net_lock();
+            network_diag::run((unsigned)rounds);
+            net_unlock();
+            return;
+        }
+        if (line.startsWith("netapi")) { // 生产 API 路径压测：发现有 cookie 但只输出脱敏统计
+            int rounds = line.substring(6).toInt();
+            if (rounds <= 0) rounds = 10;
+            net_lock();
+            network_diag::run_api((unsigned)rounds);
+            net_unlock();
+            return;
+        }
+        if (line == "cookie") { // 导出当前 cookie（调试用，供电脑端脚本测试接口）
+            Serial.printf("COOKIE wr_vid=%s wr_skey=%s wr_rt=%s\n",
+                          WR.getCookie("wr_vid").c_str(), WR.getCookie("wr_skey").c_str(), WR.getCookie("wr_rt").c_str());
+            return;
+        }
+        if (line == "usb") { // 诊断：USB/充电状态（自动休眠门控用）
+            Serial.printf("[usb] GPIO5(USB_DET)=%d isCharging=%d\n",
+                          gpio_get_level(GPIO_NUM_5), (int)M5.Power.isCharging());
+            return;
+        }
+        if (line == "time") { // 诊断：当前时钟（签名请求 ct 依赖正确校时）
+            Serial.printf("[time] unix=%lu millis=%lu\n", (unsigned long)time(nullptr), (unsigned long)(millis() / 1000));
+            return;
+        }
+        if (line == "books") { // 打印当前书架（测试用）
+            for (size_t i = 0; i < g_shelf.size(); i++)
+                Serial.printf("  %d. %s [%s]\n", i + 1, g_shelf[i].title.c_str(), g_shelf[i].bookId.c_str());
+            return;
+        }
+        if (line == "imgoff") { // 切换当前书插图开关（卡下载时解围用）
+            bool now = !book_img_off(g_cur_book.bookId);
+            book_img_off_set(g_cur_book.bookId, now);
+            Serial.printf("[img] 插图开关 → %s\n", now ? "关" : "开");
+            if (g_screen == SCR_READING && !g_pages.empty()) render_page(epd_mode_t::epd_quality, true);
+            return;
+        }
+        if (line == "dbgpages") { // 调试：按渲染走行打印每页首/末行，查页间断行
+            int lh = read_line_h(), pg_gap = para_gap(), max_w = page_max_w(), H = 80 + page_area_h();
+            for (int pg = 0; pg < (int)g_pages.size(); pg++) {
+                Cursor cur = g_pages[pg];
+                int y = 80;
+                String firstLine, lastLine;
+                bool overflow = false;
+                while (cur.blk < (int)g_blocks.size()) {
+                    ContentBlock& b = g_blocks[cur.blk];
+                    if (b.is_image) {
+                        if (book_img_off(g_cur_book.bookId)) { cur.blk++; cur.off = 0; continue; }
+                        int h = img_block_h(b.text);
+                        y += h + lh / 2;
+                        cur.blk++; cur.off = 0;
+                        if (y > SCREEN_H - 60) { overflow = true; break; }
+                        continue;
+                    }
+                    if (cur.off >= (int)b.text.length()) { cur.blk++; cur.off = 0; continue; }
+                    uint8_t st = b.style;
+                    int blh = (st == 1) ? lh * 2 : lh;
+                    float wsc = (st == 1) ? 2.0f : 1.0f;
+                    bool para = (st == 0) && is_para_start(b.text, cur.off);
+                    int indent = para ? para_indent_w() : 0;
+                    int end = next_line_end(g_read_font, b.text, cur.off, max_w - indent, wsc);
+                    String l = b.text.substring(cur.off, end); l.trim();
+                    if (l.length()) {
+                        int need = blh + ((para && y > 80) ? pg_gap : 0);
+                        if (y + need > H && y > 80) { overflow = true; break; }
+                        if (para && y > 80) y += pg_gap;
+                        if (!firstLine.length()) firstLine = l;
+                        lastLine = l;
+                        y += blh;
+                    }
+                    cur.off = end;
+                }
+                // 渲染停止点 vs 分页器给的下页起点：不一致就是有文本被跳过（断行实锤）
+                String gap;
+                if (pg + 1 < (int)g_pages.size()) {
+                    Cursor nx = g_pages[pg + 1];
+                    if (cur.blk == nx.blk && cur.off < nx.off) {
+                        gap = g_blocks[cur.blk].text.substring(cur.off, nx.off);
+                        gap.trim();
+                    }
+                }
+                Serial.printf("页%d(%d:%d) y=%d 首[%s] 尾[%s]%s%s\n", pg + 1, g_pages[pg].blk, g_pages[pg].off, y,
+                              firstLine.substring(0, 30).c_str(),
+                              lastLine.substring(0, 30).c_str(),
+                              overflow ? "" : "（未满）",
+                              gap.length() ? (" 跳过[" + gap + "]").c_str() : "");
+            }
+            Serial.println("[dbgpages] end");
+            return;
+        }
+        if (line == "wipe") { // 清掉登录态与阅读状态（还原干净机器，测首次开机用）
+            if (storage_sd_ok()) {
+                SD.remove("/weread/config.json");
+                SD.remove("/weread/state.json");
+                SD.remove("/weread/progress.json");
+            }
+            Serial.println("[wipe] 已清除 config/state/progress，重启后进配网门户");
+            return;
+        }
+        if (line == "imgs") { // 导出当前章图片块 URL（图片问题调试用）
+            int i = 0;
+            for (auto& b : g_blocks) if (b.is_image) Serial.printf("[img块 %d] %s\n", ++i, b.text.c_str());
+            Serial.printf("[img块] 共 %d 个\n", i);
+            return;
+        }
+        if (line.startsWith("dbgch ")) { // 调试：拉指定书章走生产解码路径并打印文本（错字定位用）
+            int sp = line.indexOf(' ', 6);
+            String bid = line.substring(6, sp > 0 ? sp : line.length());
+            String cuid = sp > 0 ? line.substring(sp + 1) : "1";
+            ChapterEntry ce; ce.chapterUid = cuid;
+            std::vector<ContentBlock> blocks;
+            String err;
+            net_lock();
+            bool ok = weread_api::getChapterBlocks(bid, ce, blocks, err);
+            net_unlock();
+            Serial.printf("[dbgch] ok=%d err=%s 块数=%d\n", ok, err.c_str(), (int)blocks.size());
+            int chars = 0;
+            for (auto& b : blocks) {
+                if (b.is_image) continue;
+                Serial.println("----block----");
+                Serial.println(b.text);
+                chars += b.text.length();
+                if (chars > 6000) break;
+            }
+            Serial.println("[dbgch] end");
+            return;
+        }
+        if (line == "fonts") { // 诊断：列出 /font/*.bin 并逐个试加载
+            File dir = SD.open("/font");
+            if (!dir) { Serial.println("[fonts] /font 目录打不开"); return; }
+            File e;
+            while ((e = dir.openNextFile())) {
+                String n = e.name();
+                if (e.isDirectory() || !n.endsWith(".bin")) { e.close(); continue; }
+                // 读 5 字节头：u32 char_count + u8 font_height
+                uint8_t hdr[5] = {0};
+                int rn = e.read(hdr, 5);
+                uint32_t cc = rn == 5 ? (hdr[0] | (hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24)) : 0;
+                Serial.printf("[fonts] %s 大小=%d 头=%d 字符数=%u 字高=%d ",
+                              n.c_str(), (int)e.size(), rn, cc, rn == 5 ? hdr[4] : -1);
+                e.close();
+                // 试加载到正文字体（不改 g_read_font_path，纯验证）
+                EdcFont t;
+                bool ok = t.load(n.c_str());
+                Serial.printf("→ load=%s\n", ok ? "OK" : "失败");
+            }
+            dir.close();
+            return;
+        }
+        if (line.startsWith("font ")) { // font N：切到第 N 个字体（同字体页点选）
+            if (g_fonts.empty()) show_fonts();
+            int i = line.substring(5).toInt();
+            if (i >= 1 && i <= (int)g_fonts.size() && g_book_idx >= 0) apply_font(i - 1);
+            return;
+        }
+        // 选书：N = 详情页；N:C = 直读第 C 章（跳过详情，调试用）
+        int colon = line.indexOf(':');
+        int n = line.toInt();
+        int chIdx = (colon > 0) ? line.substring(colon + 1).toInt() : 1;
+        if (n >= 1 && n <= (int)g_shelf.size()) {
+            if (colon > 0) open_book(n - 1, chIdx);
+            else open_book_detail(n - 1);
+        }
+    }
+
+    // 闲置自动休眠（充电中=接着 USB 就不睡；浅睡不返回；失败兜底会回来继续跑）
+    bool usb_in = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+    if (millis() - g_last_activity > AUTO_SLEEP_MS && !usb_in) enter_sleep();
+
+    // keep-alive 会话闲置关闭（释放 DRAM，防后续请求 TLS 内存不足 -0x7F00）
+    static unsigned long last_hk = 0;
+    if (millis() - last_hk > 5000) {
+        last_hk = millis();
+        weread_api::housekeeping();
+        img_render::housekeeping();
+        WR.housekeeping(); // v0.2.8：普通 API 会话也闲置关闭
+    }
+
+    // cookie 被服务器轮换后定期落盘（否则重启读旧 cookie → -2012 又要扫码）
+    static unsigned long last_ck_save = 0;
+    if (WR.cookiesDirty() && millis() - last_ck_save > 60000) {
+        last_ck_save = millis();
+        WR.saveCookiesToConfig();
+        WR.clearCookiesDirty();
+        Serial.println("[cfg] 轮换 cookie 已写回");
+    }
+
+    // v2 按需短连省电：阅读期间不再后台每 30 秒偷偷重连 Wi-Fi 耗电
+    // 仅在开书、唤醒、退出阅读、休眠前或用户手动点同步/全刷时短连 Wi-Fi，用完即断。
+    delay(5);
+}
+
+// ESP-IDF 兼容入口：创建独立任务运行 setup/loop
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+    static void MainTask(void *pvParameters)
+    {
+        setup();
+        while (true) {
+            loop();
+        }
+    }
+
+    void app_main(void)
+    {
+        BaseType_t rc = xTaskCreatePinnedToCore(MainTask, "MainTask", 32768, NULL, 1, NULL, 1);
+        (void)rc;
+    }
+#ifdef __cplusplus
+}
+#endif

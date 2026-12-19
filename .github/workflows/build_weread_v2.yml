@@ -1,0 +1,59 @@
+name: Build PaperS3 WeRead v2 Firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ weread-v2 ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            .pio
+          key: pio-weread-v2-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            pio-weread-v2-${{ runner.os }}-
+
+      - name: Install PlatformIO & esptool
+        run: pip install --upgrade platformio esptool
+
+      - name: Build PaperS3 WeRead v2 firmware
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! pio run -e PaperS3 2>&1 | tee build.log; then
+            grep -E "error:|fatal error:|FAILED:|undefined reference" build.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
+
+      - name: Merge into single full.bin for 0x0 one-click flashing
+        run: |
+          python -m esptool --chip esp32s3 merge-bin \
+            -o .pio/build/PaperS3/papers3-weread-v2-full.bin \
+            --flash-mode dio --flash-freq 80m --flash-size 16MB \
+            0x0 .pio/build/PaperS3/bootloader.bin \
+            0x8000 .pio/build/PaperS3/partitions.bin \
+            0x10000 .pio/build/PaperS3/firmware.bin
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaperS3-WeRead-v2-Firmware
+          path: |
+            .pio/build/PaperS3/papers3-weread-v2-full.bin
+            .pio/build/PaperS3/firmware.bin

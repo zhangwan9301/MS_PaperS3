@@ -1,0 +1,30 @@
+#pragma once
+#include <Arduino.h>
+
+struct SettingsV2 {
+    bool dark_mode = false;          // 功能3: 深色模式（黑底白字）
+    int  full_refresh_every = 10;    // 功能4: 全刷间隔 (5 / 10 / 15 / 20)
+    bool left_hand_mode = false;     // 功能5: 左手翻页模式（false=右手, true=左手）
+    int  auto_turn_sec = 0;          // 功能6: 自动翻页间隔秒数 (0=关 / 6 / 10 / 15)
+    bool auto_rotate_180 = true;     // 功能7: 180° 倒握自动旋转
+    bool custom_lock_img = false;    // 功能8: 锁屏画面 (false=书封面, true=SD /pic/ 自选图)
+    bool ble_pager_enabled = false;  // 功能9: 蓝牙翻页器开关
+};
+
+extern SettingsV2 g_v2;
+
+// 从 SD /weread/settings_v2.json 加载/保存设置
+void v2_settings_load();
+void v2_settings_save();
+
+// NTP 校时并写入 PaperS3 BM8563 硬件 RTC（UTC+8 北京时间）
+void v2_rtc_sync_from_ntp();
+
+// 获取当前 HH:MM 字符串（优先读硬件 RTC，断网依然精准）
+String v2_get_clock_hhmm();
+
+// 检测 BMI270 陀螺仪是否 180° 倒握，返回目标 rotation (0 或 2)，无变化返回 -1
+int v2_check_imu_rotation(int current_rot);
+
+// 从 SD /pic/ 目录找一张自定义锁屏壁纸（jpg/png），找不到返回空串
+String v2_find_custom_lock_image();
