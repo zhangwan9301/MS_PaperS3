@@ -3,7 +3,7 @@
 
 struct SettingsV2 {
     bool dark_mode = false;          // 功能3: 深色模式（黑底白字）
-    int  full_refresh_every = 6;     // 功能4: 全刷间隔 (4 / 6 / 10 / 15)
+    int  full_refresh_every = 20;    // 功能4: 全刷间隔 (10 / 20 / 30 / 0=关)
     bool left_hand_mode = false;     // 功能5: 左手翻页模式（false=右手, true=左手）
     int  auto_turn_sec = 0;          // 功能6: 自动翻页间隔秒数 (0=关 / 6 / 10 / 15)
     bool auto_rotate_180 = true;     // 功能7: 180° 倒握自动旋转

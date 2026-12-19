@@ -4,6 +4,7 @@
 #include <SD.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include <esp_sntp.h>
 
 SettingsV2 g_v2;
 static const char* SETTINGS_V2_PATH = "/weread/settings_v2.json";
@@ -15,10 +16,10 @@ void v2_settings_load() {
     JsonDocument doc;
     if (!deserializeJson(doc, f)) {
         g_v2.dark_mode = doc["dark_mode"] | false;
-        g_v2.full_refresh_every = doc["full_refresh_every"] | 6;
-        if (g_v2.full_refresh_every != 4 && g_v2.full_refresh_every != 6 &&
-            g_v2.full_refresh_every != 10 && g_v2.full_refresh_every != 15) {
-            g_v2.full_refresh_every = 6;
+        g_v2.full_refresh_every = doc["full_refresh_every"] | 20;
+        if (g_v2.full_refresh_every != 10 && g_v2.full_refresh_every != 20 &&
+            g_v2.full_refresh_every != 30 && g_v2.full_refresh_every != 0) {
+            g_v2.full_refresh_every = 20;
         }
         g_v2.left_hand_mode = doc["left_hand_mode"] | false;
         g_v2.auto_turn_sec = doc["auto_turn_sec"] | 0;
@@ -56,10 +57,14 @@ void v2_settings_save() {
 }
 
 void v2_rtc_sync_from_ntp() {
-    // 统一以 UTC 校时并写入 BM8563 硬件 RTC（防止 M5.begin() 把本地时间当 UTC 导致每次重启快 8 小时）
-    configTime(0, 0, "ntp.aliyun.com", "pool.ntp.org", "time.nist.gov");
-    struct tm tm_info;
-    if (getLocalTime(&tm_info, 1500)) {
+    // 强制等待真实 NTP 报文完成（不能只看 getLocalTime，否则会被 BM8563 旧错误时间短路跳过！）
+    sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+    configTime(0, 0, "ntp.aliyun.com", "cn.pool.ntp.org", "time.nist.gov");
+    unsigned long t0 = millis();
+    while (sntp_get_sync_status() != SNTP_SYNC_STATUS_COMPLETED && millis() - t0 < 3500) {
+        delay(50);
+    }
+    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
         time_t now = time(nullptr);
         struct tm utc_tm;
         gmtime_r(&now, &utc_tm);
@@ -73,8 +78,11 @@ void v2_rtc_sync_from_ntp() {
             dt.time.minutes = utc_tm.tm_min;
             dt.time.seconds = utc_tm.tm_sec;
             M5.Rtc.setDateTime(dt);
-            Serial.printf("[RTC] NTP 校时(UTC+8): %02d:%02d\n", (dt.time.hours + 8) % 24, dt.time.minutes);
+            Serial.printf("[RTC] 真实 NTP 校时成功，北京时间(UTC+8): %02d:%02d\n",
+                          (dt.time.hours + 8) % 24, dt.time.minutes);
         }
+    } else {
+        Serial.println("[RTC] NTP 校时超时，暂保持原时钟");
     }
 }
 
