@@ -671,7 +671,7 @@ static void trigger_prefetch_next5(const String& bookId, int ch_idx) {
 }
 
 static bool ensure_wifi_short_connect(bool& opened_by_sync);
-static volatile bool g_bg_sync_running;
+static volatile bool g_bg_sync_running = false;
 
 static void prefetch5_worker(void*) {
     uint32_t last_seq = 0;
@@ -1783,7 +1783,6 @@ static void draw_sync_bottom_bar(int pct) {
 }
 
 // 后台非阻塞云端进度拉取（开机秒开/唤醒秒醒时在后台跑，完全不卡界面操作！）
-static volatile bool g_bg_sync_running = false;
 static volatile bool g_bg_sync_ready = false;
 static volatile int  g_bg_sync_pct = 0; // 0=空闲, 20=连WiFi, 65=查进度, 100=完成
 static int           g_bg_sync_drawn_pct = 0;
