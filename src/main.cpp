@@ -712,7 +712,10 @@ struct WifiLease {
 
 struct PrefetchJob { char bookId[32]; int next1; };
 
-// ---------- v2.15/v2.16 独立核心(Core 0) 后台 5 章智能预缓存线程（使用 WifiLease 绝不抢断同步线程） ----------
+// ---------- v2.17 独立核心(Core 0) 全书架无脑后台静默缓存引擎 ----------
+// 优先级 1：当前正在看的书（从当前章往后一路缓存到全书末尾，再补前面已看章节）
+// 优先级 2：书架上其余所有书（自动拉目录 + 全本静默缓存，打 done.flag 永不重复下）
+// 安全护航：Core 0 独立并行不卡阅读、WifiLease 互斥防抢占、失败每 30s 重试、电量<20%未充电暂停护航
 static volatile uint32_t g_pf5_seq = 0;
 static volatile int      g_pf5_ch_idx = -1;
 static volatile bool     g_pf5_paused = false;
@@ -726,6 +729,10 @@ static void trigger_prefetch_next5(const String& bookId, int ch_idx) {
 }
 
 static volatile bool g_bg_sync_running = false;
+static bool book_download_done(const String& bookId, int total);
+static void book_download_done_mark(const String& bookId, int total);
+static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out, String& format);
+static void toc_cache_save(const String& bookId, const std::vector<ChapterEntry>& chs, const String& format);
 
 static void prefetch5_worker(void*) {
     uint32_t last_seq = 0;
@@ -743,70 +750,140 @@ static void prefetch5_worker(void*) {
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
-        last_seq = cur_seq;
-        String bid(g_pf5_book);
-        int base_ch = g_pf5_ch_idx;
-        if (!bid.length() || base_ch < 0) { need_retry = false; continue; }
-
-        // 短持锁检查后 5 章哪些还没缓存，拷贝章节元数据后立刻放锁（不阻塞主线程）
-        std::vector<ChapterEntry> missing;
-        net_lock();
-        if (g_cur_book.bookId == bid && !g_chapters.empty()) {
-            int lim = min((int)g_chapters.size() - 1, base_ch + 5);
-            for (int ci = base_ch + 1; ci <= lim; ci++) {
-                if (!blocks_cache_exists(bid, g_chapters[ci].chapterUid)) {
-                    missing.push_back(g_chapters[ci]);
-                }
-            }
-        }
-        net_unlock();
-
-        if (missing.empty()) {
-            need_retry = false;
-            continue;
-        }
-
-        Serial.printf("[后台5章缓存] 发现后5章缺少 %d 章，申请 WiFi 租约静默缓存...\n", (int)missing.size());
-        WifiLease lease;
-        if (!lease.acquire(3500)) {
-            Serial.println("[后台5章缓存] 暂无法联网，30 秒后后台重试");
+        // 低电量保护：未插充电线且电量 <20% 时暂缓整书后台缓存，30 秒后再检查
+        int batt = M5.Power.getBatteryLevel();
+        bool charging = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+        if (!charging && batt >= 0 && batt < 20) {
             need_retry = true;
             next_retry_ms = millis() + 30000UL;
             continue;
         }
 
+        last_seq = cur_seq;
+        String active_bid(g_pf5_book);
+        int base_ch = g_pf5_ch_idx;
+
+        // 1. 收集待缓存书单：当前书排第一，书架其余书排后面
+        struct BookPlan { String bookId; String title; int start_ch; bool is_active; };
+        std::vector<BookPlan> plans;
+        net_lock();
+        if (active_bid.length() && g_cur_book.bookId == active_bid) {
+            plans.push_back(BookPlan{ active_bid, String(g_cur_book.title.c_str()), max(0, base_ch), true });
+        }
+        for (size_t i = 0; i < g_shelf.size(); i++) {
+            String sbid(g_shelf[i].bookId.c_str());
+            if (!sbid.length() || sbid == active_bid) continue;
+            plans.push_back(BookPlan{ sbid, String(g_shelf[i].title.c_str()), 0, false });
+        }
+        net_unlock();
+
+        if (plans.empty()) { need_retry = false; continue; }
+
+        bool any_missing_at_all = false;
         bool any_fail = false;
-        int cached_now = 0;
-        for (size_t i = 0; i < missing.size(); i++) {
+        WifiLease lease;
+
+        for (size_t pi = 0; pi < plans.size(); pi++) {
             if (g_pf5_paused || g_pf5_seq != cur_seq || g_screen != SCR_READING) break;
-            if (blocks_cache_exists(bid, missing[i].chapterUid)) continue;
-            std::vector<ContentBlock> blocks;
-            String err;
-            net_lock();
-            bool ok = weread_api::getChapterBlocks(bid, missing[i], blocks, err);
-            net_unlock();
-            if (ok && !blocks.empty()) {
-                blocks_cache_save(bid, missing[i].chapterUid, blocks);
-                cached_now++;
-                Serial.printf("[后台5章缓存] 已缓存 %s (%d/%d)\n",
-                              missing[i].title.c_str(), cached_now, (int)missing.size());
+            const BookPlan& bp = plans[pi];
+
+            // 获取本书目录（全部用局部 vector，绝不污染主线程的 g_chapters！）
+            std::vector<ChapterEntry> chs;
+            String fmt;
+            if (bp.is_active) {
+                net_lock();
+                if (g_cur_book.bookId == bp.bookId) chs = g_chapters;
+                net_unlock();
             } else {
-                Serial.printf("[后台5章缓存] 失败 %s: %s\n", missing[i].title.c_str(), err.c_str());
-                any_fail = true;
-                break;
+                if (!toc_cache_load(bp.bookId, chs, fmt)) {
+                    if (!lease.acquire(3500)) { any_fail = true; break; }
+                    String err;
+                    net_lock();
+                    bool tok = weread_api::getChapterInfos(bp.bookId, chs, fmt, err);
+                    net_unlock();
+                    if (tok && !chs.empty()) {
+                        toc_cache_save(bp.bookId, chs, fmt);
+                    } else {
+                        Serial.printf("[全书架同步] 拉目录失败 《%s》: %s\n", bp.title.c_str(), err.c_str());
+                        any_fail = true;
+                        break;
+                    }
+                }
             }
-            vTaskDelay(pdMS_TO_TICKS(100));
+            if (chs.empty()) continue;
+            if (book_download_done(bp.bookId, (int)chs.size())) continue; // 已整本缓存完，跳过
+
+            int total = (int)chs.size();
+            int start_idx = constrain(bp.start_ch, 0, total - 1);
+            int done_cnt = 0;
+            bool book_failed = false;
+
+            for (int step = 0; step < total; step++) {
+                if (g_pf5_paused || g_pf5_seq != cur_seq || g_screen != SCR_READING) {
+                    book_failed = true;
+                    break;
+                }
+                int ci = (start_idx + step) % total;
+                if (blocks_cache_exists(bp.bookId, chs[ci].chapterUid)) {
+                    done_cnt++;
+                    continue;
+                }
+                any_missing_at_all = true;
+                if (!lease.acquire(3500)) {
+                    Serial.println("[全书架同步] 暂无法联网，30 秒后后台重试");
+                    any_fail = true;
+                    book_failed = true;
+                    break;
+                }
+                std::vector<ContentBlock> blocks;
+                String err;
+                net_lock();
+                bool ok = weread_api::getChapterBlocks(bp.bookId, chs[ci], blocks, err);
+                net_unlock();
+                if (ok && !blocks.empty()) {
+                    blocks_cache_save(bp.bookId, chs[ci].chapterUid, blocks);
+                    done_cnt++;
+                    if (done_cnt % 10 == 0 || done_cnt == total) {
+                        Serial.printf("[全书架同步] 《%s》后台缓存进度 %d/%d\n",
+                                      bp.title.c_str(), done_cnt, total);
+                    }
+                } else {
+                    Serial.printf("[全书架同步] 《%s》第%d章失败: %s，30 秒后重试\n",
+                                  bp.title.c_str(), ci + 1, err.c_str());
+                    any_fail = true;
+                    book_failed = true;
+                    break;
+                }
+                // 每下 1 章主动让出 80ms，确保 Core 1 阅读与触摸丝滑 0 卡顿
+                vTaskDelay(pdMS_TO_TICKS(80));
+                // 实时低电量检查
+                int bnow = M5.Power.getBatteryLevel();
+                bool chg = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+                if (!chg && bnow >= 0 && bnow < 20) {
+                    Serial.println("[全书架同步] 电量低于 20%，暂停后台整书缓存");
+                    any_fail = true;
+                    book_failed = true;
+                    break;
+                }
+            }
+
+            if (!book_failed && done_cnt == total) {
+                book_download_done_mark(bp.bookId, total);
+                Serial.printf("[全书架同步] 《%s》全本 %d 章已全部静默缓存完毕！\n", bp.title.c_str(), total);
+            }
+            if (any_fail) break;
         }
 
         if (any_fail) {
             need_retry = true;
             next_retry_ms = millis() + 30000UL;
-            Serial.println("[后台5章缓存] 未完全缓存，30 秒后自动重试");
         } else {
             need_retry = false;
-            Serial.println("[后台5章缓存] 后面 5 章已全部缓存完毕！");
+            if (any_missing_at_all) {
+                Serial.println("[全书架同步] 书架所有书籍已全部缓存完毕，自动关 Wi-Fi 省电！");
+            }
         }
-        // lease 析构自动调用 wifi_release()：只有所有线程都用完 Wi-Fi 时才会断射频省电！
+        // lease 析构自动归还 Wi-Fi 引用计数（无其他线程用网即立刻断射频省电）
     }
 }
 
