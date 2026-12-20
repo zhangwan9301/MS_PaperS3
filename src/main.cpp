@@ -659,6 +659,7 @@ static QueueHandle_t g_imgpre_q = nullptr;    // int（章下标），补下当�
 // 锁序铁律：永远先申请 WifiLease（内部短持 g_wifi_mtx 后立即释放），再按需持 g_net_mtx；绝不反向嵌套，数学上杜绝死锁！
 static SemaphoreHandle_t g_wifi_mtx = nullptr;
 static int               g_wifi_users = 0;
+static bool              g_offline_mode = false;
 
 static bool wifi_acquire(unsigned long timeout_ms = 3500) {
     if (!g_wifi_mtx) return false;
@@ -1237,8 +1238,6 @@ static int shelf_row_h()    { return (SCREEN_H - 140) / SHELF_PER_PAGE; }
 
 // ---------- 全局弹出式菜单（v0.2.9：所有页面点右上角状态栏图标弹出 睡眠/WiFi/登录） ----------
 static bool g_popup_menu_open = false;
-// v0.3.0：离线模式（WiFi 连不上时进书架看缓存书，不自动重连）
-static bool g_offline_mode = false;
 
 // 前向声明（enter_sleep / do_power_off 在文件后面定义；shelf_relogin 66 行已声明）
 static void enter_sleep();
