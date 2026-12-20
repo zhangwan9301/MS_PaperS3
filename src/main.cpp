@@ -425,10 +425,10 @@ static void draw_v2_book_placeholder(M5Canvas& dst, int x, int y, int w, int h, 
     }
 }
 
-// 精致状态栏（支持任意画布 & 深色模式）：蓝牙微标 + Wi-Fi + 电量数字 + 圆角电池（v2.19 纯黑高对比）
+// 精致状态栏（支持任意画布 & 深色模式）：蓝牙微标 + Wi-Fi + 电量数字 + 圆角电池（v2.20 深炭灰柔和对比）
 static int draw_status_icons_to(M5Canvas& dst, int y = 14, bool dark = false) {
-    uint16_t col = dark ? COL_V2_WHITE : COL_V2_BLACK;
-    uint8_t fg_g = dark ? 255 : 0;
+    uint16_t col = dark ? gray565(195) : gray565(68);
+    uint8_t fg_g = dark ? 195 : 68;
     uint8_t bg_g = dark ? 0 : 255;
 
     // 电池图标
@@ -2778,7 +2778,7 @@ static bool render_page_into(M5Canvas& dst, int page_idx, bool allow_net_img, bo
     bool dark = g_v2.dark_mode;
     uint16_t bg_col    = dark ? COL_V2_BLACK : COL_V2_WHITE;
     uint8_t  bg_g      = dark ? 0 : 255;
-    uint8_t  sub_fg_g  = dark ? 255 : 0; // v2.19: 页眉页脚改为纯黑/纯白高对比，快刷下也清晰锐利
+    uint8_t  sub_fg_g  = dark ? 195 : 68; // v2.20: 页眉页脚用深炭灰(#444444)，比纯黑正文柔和又不发淡
     uint16_t track_bg  = dark ? COL_V2_DARK_TRACK : COL_V2_LIGHT_GRAY;
     uint16_t track_fg  = dark ? COL_V2_WHITE : COL_V2_BLACK;
 
@@ -2963,7 +2963,7 @@ static void refresh_clock_corner_if_minute_changed() {
 
     bool dark = g_v2.dark_mode;
     uint16_t bg = dark ? COL_V2_BLACK : COL_V2_WHITE;
-    uint8_t fg_g = dark ? 255 : 0;
+    uint8_t fg_g = dark ? 195 : 68;
     uint8_t bg_g = dark ? 0 : 255;
 
     const int cw = 124, ch = 40;
