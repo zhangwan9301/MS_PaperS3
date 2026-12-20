@@ -16,6 +16,8 @@
 #include <mbedtls/platform.h>
 #include <esp_heap_caps.h>
 #include <nvs_flash.h>
+#include <nvs.h>
+#include <esp_system.h>
 #include "config.h"
 #include "storage.h"
 #include "weread_client.h"
@@ -2380,9 +2382,29 @@ static void open_book(int shelf_idx, int ch_idx_1based = 1) {
     open_chapter(ch_idx_1based - 1);
 }
 
+// ---------- v2.18 侧键“按一下开机、再按一下关机” NVS 状态标记 ----------
+static uint8_t nvs_get_was_running() {
+    nvs_handle_t h;
+    uint8_t v = 0;
+    if (nvs_open("pwr", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "run", &v);
+        nvs_close(h);
+    }
+    return v;
+}
+static void nvs_set_was_running(uint8_t v) {
+    nvs_handle_t h;
+    if (nvs_open("pwr", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "run", v);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
 // ---------- v2.12 优雅真关机（优先 TF 卡 /pic/poweroff_*.jpg，内置 3 张水墨/眠猫壁纸自动轮播 + 关机前同步） ----------
 static void do_power_off() {
-    Serial.println("[关机] 准备真关机，先同步进度并轮播关机壁纸...");
+    Serial.println("[关机] 准备真关机，先清运行标记、同步进度并轮播关机壁纸...");
+    nvs_set_was_running(0); // 标记已关机：下次按侧键将正常开机！
     g_pf5_paused = true;
     g_reader_menu_open = false;
     g_center_tap_pending = false;
@@ -2539,38 +2561,45 @@ static void enter_sleep() {
             continue;
         }
 
-        // 触摸唤醒：直接用硬件 GPIO48 电平 + 触摸队列双重检测双击（100% 灵敏，单击继续睡防口袋误触）
+        // v2.18 防误触双击唤醒：
+        // 1) 必须先确认第一击手指彻底抬起（GPIO48 连续保持高电平 >= 60ms，过滤长按/口袋压屏/FT3267 60Hz 脉冲抖动）
         if (g_touch_q) xQueueReset(g_touch_q);
-        // 第 1 步：等第一击手指抬起（GPIO48 回到高电平 1，最多等 450ms）
-        unsigned long rel_deadline = millis() + 450;
-        while (gpio_get_level(GPIO_NUM_48) == 0 && millis() < rel_deadline) {
+        unsigned long rel_deadline = millis() + 400;
+        int high_streak = 0;
+        while (millis() < rel_deadline) {
+            if (gpio_get_level(GPIO_NUM_48) == 1) {
+                high_streak += 10;
+                if (high_streak >= 60) break;
+            } else {
+                high_streak = 0;
+            }
             delay(10);
         }
-        delay(25); // 抬手消抖
+        if (high_streak < 60) {
+            Serial.println("[睡眠] 未检测到有效抬手（疑似压屏/误触），继续浅睡");
+            continue;
+        }
         if (g_touch_q) xQueueReset(g_touch_q);
 
-        // 第 2 步：800ms 内检测第二击按下（GPIO48 变低电平 0 或 g_touch_q 收到点按）
-        unsigned long deadline = millis() + 800;
+        // 2) 收紧窗口至 500ms，要求第二击落在屏幕有效内区（排除边缘握持误触）并稳定按下
+        unsigned long deadline = millis() + 500;
         bool double_tap = false;
         TouchPoint pt;
         while (millis() < deadline) {
-            if (gpio_get_level(GPIO_NUM_48) == 0) {
-                double_tap = true;
-                break;
-            }
             if (g_touch_q && xQueueReceive(g_touch_q, &pt, pdMS_TO_TICKS(15)) == pdTRUE) {
-                double_tap = true;
-                break;
+                if (pt.x >= 50 && pt.x <= SCREEN_W - 50 && pt.y >= 100 && pt.y <= SCREEN_H - 100) {
+                    double_tap = true;
+                    break;
+                }
             }
         }
         if (double_tap) {
-            Serial.println("[睡眠] 检测到双击，秒醒！");
-            // 等第二击抬手再恢复界面，防止把唤醒的第二击误判成翻页
+            Serial.println("[睡眠] 检测到有效内区双击，秒醒！");
             unsigned long rel2 = millis() + 400;
             while (gpio_get_level(GPIO_NUM_48) == 0 && millis() < rel2) delay(10);
             break;
         }
-        Serial.println("[睡眠] 仅单击，继续浅睡防误触");
+        Serial.println("[睡眠] 非有效双击，继续浅睡防误触");
     }
 
     // 4. 唤醒恢复：立刻显示原界面（秒开不等待），后台异步同步进度不卡触摸
@@ -3838,6 +3867,31 @@ void setup() {
         }
         Serial.printf("[nvs] init=%d\n", (int)nerr);
     }
+    // v2.18 侧键“按一下开机、再按一下关机”逻辑：
+    // 开机运行期间 NVS run=1；若在运行中短按侧键触发硬件复位（非软件 ESP.restart），则立刻切换为优雅关机！
+    esp_reset_reason_t rst = esp_reset_reason();
+    uint8_t was_running = nvs_get_was_running();
+    Serial.printf("[PWR] reset_reason=%d was_running=%u\n", (int)rst, (unsigned)was_running);
+    if (was_running == 1 && rst != ESP_RST_SW && rst != ESP_RST_DEEPSLEEP) {
+        Serial.println("[PWR] 检测到运行中短按侧键 → 立即执行优雅关机（轮播关机壁纸并断电）");
+        nvs_set_was_running(0);
+        M5.Display.setRotation(0);
+        canvas.setColorDepth(16);
+        canvas.setPsram(true);
+        canvas.createSprite(SCREEN_W, SCREEN_H);
+        static SPIClass sdSPI_off(FSPI);
+        sdSPI_off.begin(39, 40, 38, 47);
+        if (SD.begin(47, sdSPI_off, 40000000)) {
+            storage_note_sd(true);
+            v2_settings_load();
+            const char* ui_path = SD.exists(UI_FONT_PATH) ? UI_FONT_PATH : UI_FONT_FALLBACK;
+            g_ui_font.load(ui_path);
+        }
+        do_power_off();
+        return;
+    }
+    nvs_set_was_running(1); // 标记已开机：下次运行中短按侧键即关机！
+
     weread_api::chapter_stage_cb = chapter_stage_ui; // 拉正文进度打点 → 屏幕进度条
 
     // mbedTLS 内存分配改走 PSRAM（DRAM 长期近满导致 mbedtls_ssl_setup -0x7F00，
