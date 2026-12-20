@@ -484,10 +484,10 @@ struct ShardSession {
     unsigned long last_req = 0; // 上次请求发起时间（请求节流用）
     volatile int in_use = 0;    // 在途请求计数（housekeeping 只在 0 时才允许关闭，否则关掉在途句柄必崩）
 
-    // v2.15 请求节流：从 400ms 降至 120ms（兼顾防风控与现代网速）
+    // v2.16 请求节流：60ms（keep-alive 长连接下兼顾防风控与高速缓存）
     void pace() {
         unsigned long now = millis();
-        if (last_req && now - last_req < 120) delay(120 - (now - last_req));
+        if (last_req && now - last_req < 60) delay(60 - (now - last_req));
         last_req = millis();
     }
 

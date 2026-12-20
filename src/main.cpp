@@ -655,9 +655,63 @@ static QueueHandle_t g_coverpf_q = nullptr;   // int（书架页号），预取�
 static volatile unsigned long g_shelf_cover_new = 0; // 当前页有新封面缓存成功的时刻（后台置位，主循环防抖重绘）
 static QueueHandle_t g_imgpre_q = nullptr;    // int（章下标），补下当前章插图
 
+// ---------- v2.16 Wi-Fi 临界资源引用计数锁（彻底杜绝多线程并发抢占 Wi-Fi 导致断流/锁死！） ----------
+// 锁序铁律：永远先申请 WifiLease（内部短持 g_wifi_mtx 后立即释放），再按需持 g_net_mtx；绝不反向嵌套，数学上杜绝死锁！
+static SemaphoreHandle_t g_wifi_mtx = nullptr;
+static int               g_wifi_users = 0;
+
+static bool wifi_acquire(unsigned long timeout_ms = 3500) {
+    if (!g_wifi_mtx) return false;
+    xSemaphoreTake(g_wifi_mtx, portMAX_DELAY);
+    if (WiFi.status() == WL_CONNECTED) {
+        g_wifi_users++;
+        xSemaphoreGive(g_wifi_mtx);
+        return true;
+    }
+    if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) {
+        xSemaphoreGive(g_wifi_mtx);
+        return false;
+    }
+    Serial.printf("[WiFi资源] 线程申请联网 (当前占用=%d)...\n", g_wifi_users);
+    bool ok = WR.connectWiFiMulti(timeout_ms);
+    if (ok) {
+        g_offline_mode = false;
+        g_wifi_users++;
+    } else {
+        if (g_wifi_users == 0) WiFi.disconnect(true, false);
+        g_offline_mode = true;
+    }
+    xSemaphoreGive(g_wifi_mtx);
+    return ok;
+}
+
+static void wifi_release(bool allow_disconnect = true) {
+    if (!g_wifi_mtx) return;
+    xSemaphoreTake(g_wifi_mtx, portMAX_DELAY);
+    if (g_wifi_users > 0) g_wifi_users--;
+    if (allow_disconnect && g_wifi_users == 0 && g_screen == SCR_READING && WiFi.status() == WL_CONNECTED) {
+        Serial.println("[WiFi资源] 引用归零，安全关闭 Wi-Fi 射频省电");
+        WiFi.disconnect(true, false);
+    }
+    xSemaphoreGive(g_wifi_mtx);
+}
+
+struct WifiLease {
+    bool held = false;
+    bool acquire(unsigned long tmo = 3500) {
+        if (held) return true;
+        held = wifi_acquire(tmo);
+        return held;
+    }
+    void release(bool allow_disc = true) {
+        if (held) { held = false; wifi_release(allow_disc); }
+    }
+    ~WifiLease() { release(true); }
+};
+
 struct PrefetchJob { char bookId[32]; int next1; };
 
-// ---------- v2.15 独立核心(Core 0) 后台 5 章智能预缓存线程（绝不影响 Core 1 阅读与翻页，失败每 30s 重试） ----------
+// ---------- v2.15/v2.16 独立核心(Core 0) 后台 5 章智能预缓存线程（使用 WifiLease 绝不抢断同步线程） ----------
 static volatile uint32_t g_pf5_seq = 0;
 static volatile int      g_pf5_ch_idx = -1;
 static volatile bool     g_pf5_paused = false;
@@ -670,7 +724,6 @@ static void trigger_prefetch_next5(const String& bookId, int ch_idx) {
     g_pf5_seq++;
 }
 
-static bool ensure_wifi_short_connect(bool& opened_by_sync);
 static volatile bool g_bg_sync_running = false;
 
 static void prefetch5_worker(void*) {
@@ -712,15 +765,13 @@ static void prefetch5_worker(void*) {
             continue;
         }
 
-        Serial.printf("[后台5章缓存] 发现后5章缺少 %d 章，开始静默缓存...\n", (int)missing.size());
-        bool opened_wifi = false;
-        if (WiFi.status() != WL_CONNECTED) {
-            if (!ensure_wifi_short_connect(opened_wifi)) {
-                Serial.println("[后台5章缓存] 暂无法联网，30 秒后后台重试");
-                need_retry = true;
-                next_retry_ms = millis() + 30000UL;
-                continue;
-            }
+        Serial.printf("[后台5章缓存] 发现后5章缺少 %d 章，申请 WiFi 租约静默缓存...\n", (int)missing.size());
+        WifiLease lease;
+        if (!lease.acquire(3500)) {
+            Serial.println("[后台5章缓存] 暂无法联网，30 秒后后台重试");
+            need_retry = true;
+            next_retry_ms = millis() + 30000UL;
+            continue;
         }
 
         bool any_fail = false;
@@ -741,9 +792,9 @@ static void prefetch5_worker(void*) {
             } else {
                 Serial.printf("[后台5章缓存] 失败 %s: %s\n", missing[i].title.c_str(), err.c_str());
                 any_fail = true;
-                break; // 网络异常或被中断：先停手，30 秒后再重试
+                break;
             }
-            vTaskDelay(pdMS_TO_TICKS(150)); // 主动让出 CPU，丝毫不影响阅读
+            vTaskDelay(pdMS_TO_TICKS(100));
         }
 
         if (any_fail) {
@@ -754,12 +805,7 @@ static void prefetch5_worker(void*) {
             need_retry = false;
             Serial.println("[后台5章缓存] 后面 5 章已全部缓存完毕！");
         }
-
-        // 省电：若本次是我们开的 Wi-Fi 且没有其他同步在跑，立刻关闭射频
-        if (opened_wifi && !g_bg_sync_running && g_screen == SCR_READING) {
-            Serial.println("[省电] 后台缓存完毕，关闭 Wi-Fi 射频");
-            WiFi.disconnect(true, false);
-        }
+        // lease 析构自动调用 wifi_release()：只有所有线程都用完 Wi-Fi 时才会断射频省电！
     }
 }
 
@@ -1740,17 +1786,10 @@ static int find_page_for_chapter_offset(int target_off, const String& summary) {
 
 static bool ensure_wifi_short_connect(bool& opened_by_sync) {
     opened_by_sync = false;
-    if (WiFi.status() == WL_CONNECTED) return true;
-    if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) return false;
-    Serial.println("[同步] 极速直连 WiFi...");
-    if (WR.connectWiFiMulti(3500)) {
-        g_offline_mode = false;
-        opened_by_sync = true;
+    if (wifi_acquire(3500)) {
+        opened_by_sync = true; // 由调用方通过 wifi_release() 安全释放引用计数
         return true;
     }
-    // 连不上立刻关射频省电
-    WiFi.disconnect(true, false);
-    g_offline_mode = true;
     return false;
 }
 
@@ -1782,56 +1821,66 @@ static void draw_sync_bottom_bar(int pct) {
     M5.Display.display(bx - 2, by - 2, bw + 4, bh + 4);
 }
 
-// 后台非阻塞云端进度拉取（开机秒开/唤醒秒醒时在后台跑，完全不卡界面操作！）
+// v2.16 常驻独立 Core 0 同步线程（通过队列接收同步指令，杜绝反复建删线程的内存碎片，并通过 WifiLease 安全共享 Wi-Fi）
+static QueueHandle_t g_sync_q = nullptr;
 static volatile bool g_bg_sync_ready = false;
-static volatile int  g_bg_sync_pct = 0; // 0=空闲, 20=连WiFi, 65=查进度, 100=完成
+static volatile int  g_bg_sync_pct = 0; // 0=空闲, 25=连WiFi, 65=查进度, 100=完成
 static int           g_bg_sync_drawn_pct = 0;
-static bool g_bg_sync_opened_wifi = false;
 static String g_bg_sync_book;
 static weread_api::CloudProgress g_bg_sync_cp;
 
-static void bg_pull_sync_task(void*) {
-    String bid = g_bg_sync_book;
-    bool opened_wifi = false;
-    bool ok = false;
-    weread_api::CloudProgress cp;
-    g_bg_sync_pct = 25;
-    if (WiFi.status() == WL_CONNECTED || ensure_wifi_short_connect(opened_wifi)) {
-        g_bg_sync_pct = 65;
-        if (WR.hasValidCookie()) {
-            net_lock();
-            String err;
-            ok = weread_api::getBookProgress(bid, cp, err);
-            if (!ok) Serial.println("[后台同步] 拉取失败: " + err);
-            net_unlock();
+struct SyncReq { char bookId[48]; };
+
+static void sync_worker(void*) {
+    SyncReq req;
+    for (;;) {
+        if (xQueueReceive(g_sync_q, &req, portMAX_DELAY) != pdTRUE) continue;
+        String bid(req.bookId);
+        if (!bid.length()) continue;
+        g_bg_sync_running = true;
+        g_bg_sync_book = bid;
+        g_bg_sync_ready = false;
+        g_bg_sync_pct = 25;
+
+        bool ok = false;
+        weread_api::CloudProgress cp;
+        {
+            WifiLease lease;
+            if (lease.acquire(3500)) {
+                g_bg_sync_pct = 65;
+                if (WR.hasValidCookie()) {
+                    net_lock();
+                    String err;
+                    ok = weread_api::getBookProgress(bid, cp, err);
+                    if (!ok) Serial.println("[同步线程] 拉取失败: " + err);
+                    net_unlock();
+                }
+                v2_rtc_sync_from_ntp(); // 放在拉进度之后执行，绝不拖慢同步！
+            }
+            // lease 在此安全释放 Wi-Fi 引用计数（若后台5章缓存正在用网，绝不误断！）
         }
-        v2_rtc_sync_from_ntp(); // 放在拉进度之后执行，绝不拖慢同步！
+
+        if (ok) {
+            g_bg_sync_cp = cp;
+            g_bg_sync_pct = 100;
+            g_bg_sync_ready = true;
+        } else {
+            g_bg_sync_pct = 0;
+        }
+        g_bg_sync_running = false;
     }
-    g_bg_sync_opened_wifi = opened_wifi;
-    if (ok) {
-        g_bg_sync_cp = cp;
-        g_bg_sync_pct = 100;
-        g_bg_sync_ready = true;
-    } else {
-        if (opened_wifi) WiFi.disconnect(true, false);
-        g_bg_sync_pct = 0;
-    }
-    g_bg_sync_running = false;
-    vTaskDelete(nullptr);
 }
 
 static void start_bg_pull_sync(const String& bookId) {
-    if (!bookId.length() || g_bg_sync_running) return;
+    if (!bookId.length() || !g_sync_q) return;
     if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) return;
-    g_bg_sync_book = bookId;
-    g_bg_sync_ready = false;
-    g_bg_sync_pct = 15;
-    g_bg_sync_running = true;
-    xTaskCreatePinnedToCore(bg_pull_sync_task, "bgsync", 10240, nullptr, 1, nullptr, 1);
+    SyncReq req;
+    strlcpy(req.bookId, bookId.c_str(), sizeof(req.bookId));
+    xQueueOverwrite(g_sync_q, &req);
 }
 
 static void apply_bg_pull_sync_if_ready() {
-    // 实时把后台同步进度映射到底部 6px 细进度条（主线程安全绘制）
+    // 实时把后台同步进度映射到底部 14px 进度条（主线程安全绘制）
     int cur_pct = g_bg_sync_pct;
     if (cur_pct != g_bg_sync_drawn_pct) {
         g_bg_sync_drawn_pct = cur_pct;
@@ -1842,7 +1891,6 @@ static void apply_bg_pull_sync_if_ready() {
     if (!g_bg_sync_ready) return;
     g_bg_sync_ready = false;
     weread_api::CloudProgress cp = g_bg_sync_cp;
-    bool opened_wifi = g_bg_sync_opened_wifi;
 
     if (g_screen == SCR_READING && g_cur_book.bookId == g_bg_sync_book && !g_chapters.empty()) {
         int cloud_ch_idx = find_cloud_chapter_idx(cp);
@@ -1856,7 +1904,7 @@ static void apply_bg_pull_sync_if_ready() {
             }
         }
         if (cloud_ahead) {
-            Serial.printf("[后台同步] 手机进度更靠后 (云端 ch=%d off=%d > 本地 ch=%d off=%d)，无感跟进\n",
+            Serial.printf("[同步线程] 手机进度更靠后 (云端 ch=%d off=%d > 本地 ch=%d off=%d)，无感跟进\n",
                           cloud_ch_idx + 1, cp.chapterOffset, g_ch_idx + 1, local_off);
             g_cur_book.progressChapterUid = cp.chapterUid;
             g_cur_book.progress = cp.progress;
@@ -1872,7 +1920,7 @@ static void apply_bg_pull_sync_if_ready() {
             }
             progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         } else {
-            Serial.printf("[后台同步] 本地已是最新 (本地 ch=%d, 云端 ch=%d)\n", g_ch_idx + 1, cloud_ch_idx + 1);
+            Serial.printf("[同步线程] 本地已是最新 (本地 ch=%d, 云端 ch=%d)\n", g_ch_idx + 1, cloud_ch_idx + 1);
             if (g_screen == SCR_READING && !g_reader_menu_open) {
                 draw_sync_bottom_bar(100);
                 delay(350);
@@ -1882,10 +1930,6 @@ static void apply_bg_pull_sync_if_ready() {
     }
     g_bg_sync_pct = 0;
     g_bg_sync_drawn_pct = 0;
-    if (opened_wifi && g_screen == SCR_READING) {
-        Serial.println("[省电] 后台同步完毕，关闭 Wi-Fi 射频");
-        WiFi.disconnect(true, false);
-    }
 }
 
 // 双向智能同步：先查云端进度，进度只进不退绝不覆盖手机；同步完若在阅读中立即断 WiFi 省电
@@ -1974,8 +2018,9 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
     if (WiFi.status() == WL_CONNECTED) v2_rtc_sync_from_ntp(); // 同步完成后再校准时钟（10分钟内自动跳过）
     // 按需短连省电：阅读中同步完成且本章已缓存时，立即断 Wi-Fi 射频
     if (opened_wifi && g_screen == SCR_READING) {
-        Serial.println("[省电] 同步完毕，立即关闭 Wi-Fi 射频");
-        WiFi.disconnect(true, false);
+        wifi_release(true);
+    } else if (opened_wifi) {
+        wifi_release(false);
     }
 }
 
@@ -2038,9 +2083,9 @@ static void continue_reading() {
         }
     }
     if (g_pending_sync) sync_with_cloud(true, false);
-    // 省电：本章已进入阅读，若刚才是短连开的 WiFi 则立刻关闭
+    // 省电：释放本次 Wi-Fi 租约（若无其他线程用网则自动断射频）
     if (opened_wifi) {
-        WiFi.disconnect(true, false);
+        wifi_release(true);
     }
 }
 
@@ -2160,16 +2205,20 @@ static bool auto_split_txt_chapters_if_needed(const String& bookId) {
     return false;
 }
 
-// 下载整本：逐章拉 blocks 存 SD 缓存（插图上屏时才按需下载，不在此下载）；点按取消
+// 下载整本：v2.16 优先从当前阅读章节往后下载（先把后面要看的章秒缓存完，再补前面已看过的），点按随时取消
 static void download_all() {
     if (!g_cur_book.bookId.length() || g_chapters.empty()) return;
-    bool opened_wifi = false;
-    if (WiFi.status() != WL_CONNECTED) ensure_wifi_short_connect(opened_wifi);
+    WifiLease lease;
+    lease.acquire(4000);
     BookEntry& b = g_cur_book;
     int total = g_chapters.size(), done = 0, fetched = 0;
+    int start_ch = 0, tmp_p = 0;
+    progress_load_local(b.bookId, start_ch, tmp_p);
+    start_ch = constrain(start_ch, 0, max(0, total - 1));
     unsigned long t0 = millis();
     draw_download_progress(b.title, 0, total, 0); // 立即显示，别让用户等
-    for (int i = 0; i < total; i++) {
+    for (int step = 0; step < total; step++) {
+        int i = (start_ch + step) % total;
         // 取消检测（触摸任务在后台填充队列）
         // v0.2.8：点取消时置 g_net_cancel——进行中的 HTTP 请求完成后后续请求不再发起，
         // 最坏堵 1 个 HTTP 超时（20s）而不是整章 4 请求 × 2 层重试（数分钟）
@@ -2234,7 +2283,7 @@ static void download_all() {
     } else {
         screen_msg("下载完成", b.title, String(done) + "/" + String(total) + " 章");
     }
-    if (opened_wifi) WiFi.disconnect(true, false);
+    lease.release(false);
     render_book_detail();
 }
 
@@ -2550,8 +2599,7 @@ static void open_chapter(int ch_idx, int page) {
     }
     net_unlock();
     if (opened_wifi_for_ch) {
-        Serial.println("[省电] 本章拉取完成，关闭 Wi-Fi 射频");
-        WiFi.disconnect(true, false);
+        wifi_release(true);
     }
 
     g_ch_idx = ch_idx;
@@ -3348,7 +3396,7 @@ static void handle_toc_touch(int x, int y) {
                 screen_msg("书架刷新失败", err, "已保留本地书架");
                 delay(1200);
             }
-            if (opened_wifi) WiFi.disconnect(true, false);
+            if (opened_wifi) wifi_release(false);
         } else {
             screen_msg("WiFi 未连接", "无法刷新云端书架");
             delay(1000);
@@ -3410,7 +3458,7 @@ static void handle_shelf_touch(int x, int y) {
                 screen_msg("书架刷新失败", err, "已保留本地书架");
                 delay(1200);
             }
-            if (opened_wifi) WiFi.disconnect(true, false);
+            if (opened_wifi) wifi_release(false);
         } else {
             screen_msg("WiFi 未连接", "无法刷新云端书架");
             delay(1000);
@@ -3751,14 +3799,16 @@ void setup() {
     gpio_reset_pin(GPIO_NUM_5);
     gpio_set_direction(GPIO_NUM_5, GPIO_MODE_INPUT);
 
-    // 后台网络任务（预取下一章/相邻页封面/进度上传）与互斥锁
+    // 后台网络任务（Core 0：Wi-Fi 临界资源引用计数锁 + 独立同步线程 + 独立 5 章预缓存线程）
+    g_wifi_mtx = xSemaphoreCreateMutex();
     g_net_mtx = xSemaphoreCreateRecursiveMutex();
     g_upload_q = xQueueCreate(4, sizeof(UploadJob));
-    g_prefetch_q = xQueueCreate(1, sizeof(PrefetchJob)); // 长度 1，配合 xQueueOverwrite 只留最新目标
+    g_prefetch_q = xQueueCreate(1, sizeof(PrefetchJob));
     g_coverpf_q = xQueueCreate(1, sizeof(int));
     g_imgpre_q = xQueueCreate(1, sizeof(int));
+    g_sync_q = xQueueCreate(1, sizeof(SyncReq));
     xTaskCreatePinnedToCore(net_worker, "netjob", 12288, NULL, 1, NULL, 0);
-    // v2.15: 独立 Core 0 后台 5 章预缓存线程（与 Core 1 主阅读/触摸完全隔离，绝不卡翻页）
+    xTaskCreatePinnedToCore(sync_worker, "syncjob", 10240, NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(prefetch5_worker, "pf5", 12288, NULL, 1, NULL, 0);
 
     // 探测 SD 卡；配置/缓存/字体都依赖它（storage 层配置优先 SD，缺失回退 SPIFFS）
