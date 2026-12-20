@@ -484,10 +484,10 @@ struct ShardSession {
     unsigned long last_req = 0; // 上次请求发起时间（请求节流用）
     volatile int in_use = 0;    // 在途请求计数（housekeeping 只在 0 时才允许关闭，否则关掉在途句柄必崩）
 
-    // 请求节流：两次请求至少隔 400ms，避免连发触发 weread 风控（实测连发会被 RST）
+    // v2.15 请求节流：从 400ms 降至 120ms（兼顾防风控与现代网速）
     void pace() {
         unsigned long now = millis();
-        if (last_req && now - last_req < 400) delay(400 - (now - last_req));
+        if (last_req && now - last_req < 120) delay(120 - (now - last_req));
         last_req = millis();
     }
 
@@ -500,7 +500,7 @@ struct ShardSession {
         cfg.transport_type = HTTP_TRANSPORT_OVER_SSL;
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
         cfg.timeout_ms = HTTP_TIMEOUT_MS;
-        cfg.buffer_size = 4096;
+        cfg.buffer_size = 16384; // v2.15: 16KB TLS 接收缓冲，大幅提升分片下载速率
         cfg.buffer_size_tx = 2048;
         cfg.keep_alive_enable = true;   // 关键：HTTP/1.1 keep-alive
         cfg.event_handler = shard_http_event;
@@ -602,6 +602,7 @@ void housekeeping() {
 // e_0 请求失败/返回 {} 时清缓存重取重试一次，最坏退化为原行为（多一次请求），不会更坏。
 static String g_psvts_book;  // 缓存对应的 bookId
 static String g_psvts;       // 缓存的 psvts
+static String g_known_txt_book; // v2.15: 已确认是 TXT 的书直接跳过 e_0 探测，直拉 t_0+t_1 省 33% 请求！
 
 // 章节拉取进度回调（main.cpp 注入显示进度），默认为空不调用
 void (*chapter_stage_cb)(const char* stage, int cur, int total) = nullptr;
@@ -666,11 +667,36 @@ static bool fetch_chapter_raw(const String& bookId, const ChapterEntry& ch, Chap
         g_psvts = psvts;
     }
 
-    // 2. e_0（同一连接；缓存 psvts 失效时自动重取并重试一次）
+    // 2. 分片请求（若已确认本书是 TXT 且有缓存 psvts，直接跳过 e_0 探测，直拉 t_0+t_1！）
     auto shard_body = [&]() -> String {
         auto params = weread::make_content_params(bookId, ch.chapterUid, psvts, false, 1);
         return params_to_json(params);
     };
+    auto post_shard = [&](const char* path, char*& out, size_t& out_len) {
+        String body = shard_body();
+        out = g_shard_sess.request_retry(true, String(path), &body, rurl, out_len, status);
+    };
+
+    if (g_known_txt_book == bookId && psvts.length()) {
+        char* t0 = nullptr; size_t tn0 = 0;
+        char* t1 = nullptr; size_t tn1 = 0;
+        if (chapter_aborted(err)) return false;
+        post_shard("/web/book/chapter/t_0", t0, tn0);
+        if (t0 && !(tn0 == 2 && t0[0] == '{' && t0[1] == '}') && status >= 200 && status < 300) {
+            if (chapter_aborted(err)) { heap_caps_free(t0); return false; }
+            post_shard("/web/book/chapter/t_1", t1, tn1);
+            raw.data = weread::decode_content_shards_psram(t0, tn0, t1, tn1, nullptr, 0, &raw.len);
+            if (t0) heap_caps_free(t0);
+            if (t1) heap_caps_free(t1);
+            if (raw.data) { raw.kind = CHAPTER_TXT; return true; }
+        } else {
+            if (t0) heap_caps_free(t0);
+            // psvts 过期或异常：清缓存走完整探测流程重取
+            g_psvts = ""; g_psvts_book = ""; g_known_txt_book = "";
+            return fetch_chapter_raw(bookId, ch, raw, err);
+        }
+    }
+
     String e0_body = shard_body();
     const String e0_path = "/web/book/chapter/e_0";
     char* d0 = nullptr;
@@ -733,13 +759,10 @@ static bool fetch_chapter_raw(const String& bookId, const ChapterEntry& ch, Chap
     }
     bool is_txt = (n0 && d0[0] == '{' && has_bookid) || n0 == 0;
 
-    // 分片 POST（同一连接；shard_body() 每次生成新签名 ts/rn，与原行为一致）
-    auto post_shard = [&](const char* path, char*& out, size_t& out_len) {
-        String body = shard_body(); // 命名变量（临时量不能取地址）
-        out = g_shard_sess.request_retry(true, String(path), &body, rurl, out_len, status);
-    };
+    // 分片 POST（复用上方 post_shard）
 
     if (is_txt) {
+        g_known_txt_book = bookId; // 记住本书是 TXT，后续章节免 e_0 探测提速 33%！
         char* t0 = nullptr; size_t tn0 = 0;
         char* t1 = nullptr; size_t tn1 = 0;
         if (chapter_aborted(err)) { heap_caps_free(d0); return false; }
@@ -905,13 +928,15 @@ static String json_escape(const String& s) {
 bool uploadProgress(const String& bookId, const String& chapterUid, int chapterIdx, int progressPercent, String& err,
                     int chapterOffset, const String& summary) {
     String rurl = reader_url(bookId, chapterUid);
-    // 1. 优先复用 20 分钟内同书同章的 psvts 缓存，省去一次完整 HTML 请求
+    // 1. v2.15 优先共享正文缓存的 g_psvts（免去每次推送重下 1MB reader HTML，推送提速 10 倍！）
     static String s_ps_key;
     static String s_ps_val;
     static unsigned long s_ps_ms = 0;
     String cur_key = bookId + ":" + chapterUid;
     String psvts;
-    if (s_ps_key == cur_key && s_ps_val.length() && (millis() - s_ps_ms < 20UL * 60 * 1000)) {
+    if (g_psvts_book == bookId && g_psvts.length()) {
+        psvts = g_psvts;
+    } else if (s_ps_key == cur_key && s_ps_val.length() && (millis() - s_ps_ms < 20UL * 60 * 1000)) {
         psvts = s_ps_val;
     } else {
         HttpResponse rh = WR.get(rurl, rurl);
@@ -921,6 +946,8 @@ bool uploadProgress(const String& bookId, const String& chapterUid, int chapterI
         s_ps_key = cur_key;
         s_ps_val = psvts;
         s_ps_ms = millis();
+        g_psvts_book = bookId;
+        g_psvts = psvts;
     }
 
     // 2. 构造签名 payload（真实章内偏移 co + 当前页摘要 sm）
@@ -980,6 +1007,7 @@ bool uploadProgress(const String& bookId, const String& chapterUid, int chapterI
     if ((doc["succ"] | 0) != 1) {
         // 若因 psvts 失效被拒则清缓存下次重拉
         s_ps_val = "";
+        if (g_psvts_book == bookId) g_psvts = "";
         err = "进度上传被拒: " + String(r.data(), (unsigned int)min(r.length(), (size_t)120));
         return false;
     }

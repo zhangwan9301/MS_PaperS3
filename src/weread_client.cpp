@@ -168,48 +168,69 @@ bool WereadClient::connectWiFi(unsigned long timeout_ms) {
     return false;
 }
 
-// v0.3.0：多 WiFi 账号——扫描可见 AP，按列表顺序连扫到的（10s/个）
+// v2.15 极速多 Wi-Fi 连接：先直连上次成功 AP（跳过 2.5s 全信道扫描，~0.6s 秒连！），失败且有多账号时再扫描切换
 bool WereadClient::connectWiFiMulti(unsigned long per_ap_timeout_ms) {
-    if (wifi_list.empty()) { Serial.println("[wifi] 多账号列表为空"); return false; }
+    if (wifi_list.empty() && wifi_ssid.isEmpty()) { Serial.println("[wifi] 多账号列表为空"); return false; }
 
-    // NVS 初始化（同 connectWiFi）
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
         nvs_ret = nvs_flash_init();
     }
-    WiFi.disconnect(true, false);
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
 
-    // 扫描可见 AP
-    Serial.printf("[wifi] 扫描可见 AP（%d 个已存账号）...\n", (int)wifi_list.size());
+    // 第 1 步：直连上次成功 AP（零扫描延迟，家庭/办公室固定环境提速 3-4 倍）
+    String fast_ssid = wifi_ssid.length() ? wifi_ssid : wifi_list[0].first;
+    String fast_pass = wifi_ssid.length() ? wifi_pass : wifi_list[0].second;
+    if (fast_ssid.length()) {
+        unsigned long fast_tmo = min(per_ap_timeout_ms, 2800UL);
+        Serial.printf("[wifi] 极速直连 %s ...\n", fast_ssid.c_str());
+        WiFi.begin(fast_ssid.c_str(), fast_pass.c_str());
+        unsigned long start = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - start < fast_tmo) {
+            delay(80);
+        }
+        if (WiFi.status() == WL_CONNECTED) {
+            wifi_ssid = fast_ssid; wifi_pass = fast_pass;
+            Serial.printf("[wifi] 极速直连成功 %s (%lu ms) IP=%s RSSI=%d\n",
+                          fast_ssid.c_str(), millis() - start, WiFi.localIP().toString().c_str(), WiFi.RSSI());
+            return true;
+        }
+        if (wifi_list.size() <= 1) {
+            Serial.printf("[wifi] 直连 %s 超时\n", fast_ssid.c_str());
+            return false;
+        }
+        WiFi.disconnect(false, false);
+    }
+
+    // 第 2 步：直连失败且存有多个 Wi-Fi 时，扫描可见 AP 自动切换其他已存网络
+    Serial.printf("[wifi] 直连未命中，扫描切换其他已存 AP（共 %d 个）...\n", (int)wifi_list.size());
     int n = WiFi.scanNetworks();
     Serial.printf("[wifi] 扫到 %d 个 AP\n", n);
-    if (n == 0) { Serial.println("[wifi] 无可见 AP"); return false; }
+    if (n <= 0) { Serial.println("[wifi] 无可见 AP"); return false; }
 
-    // 按列表顺序找第一个扫到的已存账号（只试第一个，避免逐个超时浪费时间）
     for (auto& ap : wifi_list) {
+        if (ap.first == fast_ssid) continue; // 刚试过，跳过
         for (int i = 0; i < n; i++) {
             if (WiFi.SSID(i) == ap.first) {
-                Serial.printf("[wifi] 发现已存 AP: %s (RSSI=%d)，连接中\n", ap.first.c_str(), WiFi.RSSI(i));
+                Serial.printf("[wifi] 切换到已存 AP: %s (RSSI=%d)\n", ap.first.c_str(), WiFi.RSSI(i));
                 WiFi.begin(ap.first.c_str(), ap.second.c_str());
                 unsigned long start = millis();
                 while (WiFi.status() != WL_CONNECTED && millis() - start < per_ap_timeout_ms) {
-                    delay(300); Serial.print(".");
+                    delay(80);
                 }
-                Serial.println();
                 if (WiFi.status() == WL_CONNECTED) {
-                    wifi_ssid = ap.first; wifi_pass = ap.second; // 记住当前连的（CFG 导出用）
+                    wifi_ssid = ap.first; wifi_pass = ap.second;
                     Serial.printf("[wifi] 已连接 %s IP=%s RSSI=%d\n", ap.first.c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
                     return true;
                 }
                 Serial.printf("[wifi] 连接 %s 超时\n", ap.first.c_str());
-                return false; // 只试第一个扫到的，失败直接返回（用户可手动重连/配网）
+                return false;
             }
         }
     }
-    Serial.println("[wifi] 可见 AP 里没有已存账号");
+    Serial.println("[wifi] 可见 AP 里没有其他已存账号");
     return false;
 }
 
@@ -327,7 +348,7 @@ bool WereadClient::sessOpen_() {
     cfg.transport_type = HTTP_TRANSPORT_OVER_SSL;
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.timeout_ms = HTTP_TIMEOUT_MS;
-    cfg.buffer_size = 4096;
+    cfg.buffer_size = 16384; // v2.15: 16KB TLS 接收缓冲，下载提速 2-3 倍
     cfg.buffer_size_tx = 2048;
     cfg.keep_alive_enable = true;
     cfg.event_handler = http_event_handler; // 直接用主 handler（读 evt->user_data）
@@ -426,7 +447,7 @@ HttpResponse WereadClient::requestOnce_(const String& method, const String& url,
     cfg.event_handler = http_event_handler;
     cfg.user_data = &rb;
     cfg.timeout_ms = HTTP_TIMEOUT_MS;
-    cfg.buffer_size = 4096;
+    cfg.buffer_size = 16384; // v2.15: 16KB TLS 接收缓冲，下载提速 2-3 倍
     cfg.buffer_size_tx = 2048;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);

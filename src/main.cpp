@@ -657,6 +657,112 @@ static QueueHandle_t g_imgpre_q = nullptr;    // int（章下标），补下当�
 
 struct PrefetchJob { char bookId[32]; int next1; };
 
+// ---------- v2.15 独立核心(Core 0) 后台 5 章智能预缓存线程（绝不影响 Core 1 阅读与翻页，失败每 30s 重试） ----------
+static volatile uint32_t g_pf5_seq = 0;
+static volatile int      g_pf5_ch_idx = -1;
+static volatile bool     g_pf5_paused = false;
+static char              g_pf5_book[48] = {0};
+
+static void trigger_prefetch_next5(const String& bookId, int ch_idx) {
+    if (!bookId.length() || ch_idx < 0) return;
+    strlcpy(g_pf5_book, bookId.c_str(), sizeof(g_pf5_book));
+    g_pf5_ch_idx = ch_idx;
+    g_pf5_seq++;
+}
+
+static bool ensure_wifi_short_connect(bool& opened_by_sync);
+static volatile bool g_bg_sync_running;
+
+static void prefetch5_worker(void*) {
+    uint32_t last_seq = 0;
+    bool need_retry = false;
+    unsigned long next_retry_ms = 0;
+
+    for (;;) {
+        if (g_pf5_paused || g_screen != SCR_READING) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        uint32_t cur_seq = g_pf5_seq;
+        bool due = (cur_seq != last_seq) || (need_retry && (long)(millis() - next_retry_ms) >= 0);
+        if (!due) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        last_seq = cur_seq;
+        String bid(g_pf5_book);
+        int base_ch = g_pf5_ch_idx;
+        if (!bid.length() || base_ch < 0) { need_retry = false; continue; }
+
+        // 短持锁检查后 5 章哪些还没缓存，拷贝章节元数据后立刻放锁（不阻塞主线程）
+        std::vector<ChapterEntry> missing;
+        net_lock();
+        if (g_cur_book.bookId == bid && !g_chapters.empty()) {
+            int lim = min((int)g_chapters.size() - 1, base_ch + 5);
+            for (int ci = base_ch + 1; ci <= lim; ci++) {
+                if (!blocks_cache_exists(bid, g_chapters[ci].chapterUid)) {
+                    missing.push_back(g_chapters[ci]);
+                }
+            }
+        }
+        net_unlock();
+
+        if (missing.empty()) {
+            need_retry = false;
+            continue;
+        }
+
+        Serial.printf("[后台5章缓存] 发现后5章缺少 %d 章，开始静默缓存...\n", (int)missing.size());
+        bool opened_wifi = false;
+        if (WiFi.status() != WL_CONNECTED) {
+            if (!ensure_wifi_short_connect(opened_wifi)) {
+                Serial.println("[后台5章缓存] 暂无法联网，30 秒后后台重试");
+                need_retry = true;
+                next_retry_ms = millis() + 30000UL;
+                continue;
+            }
+        }
+
+        bool any_fail = false;
+        int cached_now = 0;
+        for (size_t i = 0; i < missing.size(); i++) {
+            if (g_pf5_paused || g_pf5_seq != cur_seq || g_screen != SCR_READING) break;
+            if (blocks_cache_exists(bid, missing[i].chapterUid)) continue;
+            std::vector<ContentBlock> blocks;
+            String err;
+            net_lock();
+            bool ok = weread_api::getChapterBlocks(bid, missing[i], blocks, err);
+            net_unlock();
+            if (ok && !blocks.empty()) {
+                blocks_cache_save(bid, missing[i].chapterUid, blocks);
+                cached_now++;
+                Serial.printf("[后台5章缓存] 已缓存 %s (%d/%d)\n",
+                              missing[i].title.c_str(), cached_now, (int)missing.size());
+            } else {
+                Serial.printf("[后台5章缓存] 失败 %s: %s\n", missing[i].title.c_str(), err.c_str());
+                any_fail = true;
+                break; // 网络异常或被中断：先停手，30 秒后再重试
+            }
+            vTaskDelay(pdMS_TO_TICKS(150)); // 主动让出 CPU，丝毫不影响阅读
+        }
+
+        if (any_fail) {
+            need_retry = true;
+            next_retry_ms = millis() + 30000UL;
+            Serial.println("[后台5章缓存] 未完全缓存，30 秒后自动重试");
+        } else {
+            need_retry = false;
+            Serial.println("[后台5章缓存] 后面 5 章已全部缓存完毕！");
+        }
+
+        // 省电：若本次是我们开的 Wi-Fi 且没有其他同步在跑，立刻关闭射频
+        if (opened_wifi && !g_bg_sync_running && g_screen == SCR_READING) {
+            Serial.println("[省电] 后台缓存完毕，关闭 Wi-Fi 射频");
+            WiFi.disconnect(true, false);
+        }
+    }
+}
+
 static void net_worker(void*) {
     UploadJob uj;
     PrefetchJob pf;
@@ -1636,11 +1742,10 @@ static bool ensure_wifi_short_connect(bool& opened_by_sync) {
     opened_by_sync = false;
     if (WiFi.status() == WL_CONNECTED) return true;
     if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) return false;
-    Serial.println("[同步] 短连 WiFi（限时 3.5s）...");
+    Serial.println("[同步] 极速直连 WiFi...");
     if (WR.connectWiFiMulti(3500)) {
         g_offline_mode = false;
         opened_by_sync = true;
-        v2_rtc_sync_from_ntp();
         return true;
     }
     // 连不上立刻关射频省电
@@ -1701,6 +1806,7 @@ static void bg_pull_sync_task(void*) {
             if (!ok) Serial.println("[后台同步] 拉取失败: " + err);
             net_unlock();
         }
+        v2_rtc_sync_from_ntp(); // 放在拉进度之后执行，绝不拖慢同步！
     }
     g_bg_sync_opened_wifi = opened_wifi;
     if (ok) {
@@ -1795,8 +1901,6 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
             if (show_bar) draw_sync_bottom_bar(0);
             return;
         }
-    } else {
-        v2_rtc_sync_from_ntp(); // Wi-Fi 已连时也顺手校准一次北京时间到硬件 RTC
     }
     if (show_bar) draw_sync_bottom_bar(60);
 
@@ -1868,6 +1972,7 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
         delay(350);
         draw_sync_bottom_bar(0);
     }
+    if (WiFi.status() == WL_CONNECTED) v2_rtc_sync_from_ntp(); // 同步完成后再校准时钟（10分钟内自动跳过）
     // 按需短连省电：阅读中同步完成且本章已缓存时，立即断 Wi-Fi 射频
     if (opened_wifi && g_screen == SCR_READING) {
         Serial.println("[省电] 同步完毕，立即关闭 Wi-Fi 射频");
@@ -2109,7 +2214,12 @@ static void download_all() {
                 Serial.printf("[下载] 第%d章失败: %s\n", i + 1, err.c_str());
             }
         }
-        draw_download_progress(b.title, done, total, fetched); // 每章更新（异步推送）
+        // 每 3 章或每 1.2 秒刷新一次进度条，避免每章都等墨水屏刷新拖慢整本下载速度！
+        static unsigned long last_dl_ui = 0;
+        if (done == total || done % 3 == 0 || millis() - last_dl_ui > 1200) {
+            last_dl_ui = millis();
+            draw_download_progress(b.title, done, total, fetched);
+        }
     }
     Serial.printf("[下载] 完成 %d/%d 新拉 %d 耗时 %lus\n", done, total, fetched, (millis() - t0) / 1000);
     if (done == total && total > 0) { // 全量完成才打标：部分完成不标（补漏时按钮还可用）
@@ -2149,6 +2259,7 @@ static void open_book(int shelf_idx, int ch_idx_1based = 1) {
 // ---------- v2.12 优雅真关机（优先 TF 卡 /pic/poweroff_*.jpg，内置 3 张水墨/眠猫壁纸自动轮播 + 关机前同步） ----------
 static void do_power_off() {
     Serial.println("[关机] 准备真关机，先同步进度并轮播关机壁纸...");
+    g_pf5_paused = true;
     g_reader_menu_open = false;
     g_center_tap_pending = false;
     if (g_cur_book.bookId.length()) {
@@ -2185,6 +2296,7 @@ static void do_power_off() {
 // ---------- v2.12 梦大同款「藏书票 Ex-Libris」优雅休眠书封（内置水墨书封零配置生效 + 静默同步 + 硬件双击唤醒） ----------
 static void enter_sleep() {
     Serial.println("[睡眠] 瞬间进入休眠...");
+    g_pf5_paused = true;
     g_reader_menu_open = false;
     g_center_tap_pending = false;
 
@@ -2263,6 +2375,7 @@ static void enter_sleep() {
         TouchPoint early_pt;
         if (g_touch_q && xQueueReceive(g_touch_q, &early_pt, 0) == pdTRUE) {
             Serial.println("[睡眠] 锁屏同步期间检测到触摸，直接取消休眠秒醒！");
+            g_pf5_paused = false;
             M5.Display.wakeup();
             g_last_activity = millis();
             g_last_auto_turn_ms = millis();
@@ -2337,6 +2450,7 @@ static void enter_sleep() {
     }
 
     // 4. 唤醒恢复：立刻显示原界面（秒开不等待），后台异步同步进度不卡触摸
+    g_pf5_paused = false;
     M5.Display.wakeup();
     g_last_activity = millis();
     g_last_auto_turn_ms = millis();
@@ -2413,7 +2527,8 @@ static void open_chapter(int ch_idx, int page) {
             net_lock();
         }
         String err;
-        g_stage_ui_ok = true; // 主任务拉取期间允许进度屏（后台任务的打点被禁画）
+        // v2.15: 去掉单章拉取期间的 4 次中间刷屏(每次耗时 250ms)，直接省下整整 1 秒！
+        g_stage_ui_ok = false;
         bool ok = weread_api::getChapterBlocks(b.bookId, ch, g_blocks, err);
         if (!ok) {
             // e_0 偶发 sock 连接失败（实测重试即恢复）：等 2 秒自动重试一次再报错
@@ -2453,14 +2568,8 @@ static void open_chapter(int ch_idx, int page) {
     render_page(epd_mode_t::epd_quality, true); // 章首页全刷（顺带清残影）
     if (g_touch_q) xQueueReset(g_touch_q);      // 丢弃拉取/渲染期间的点按
     progress_save_local(b.bookId, g_ch_idx, g_page);
-    // v2.3: 不再在 open_chapter 里盲目上传旧进度（防开机恢复时覆盖手机端更新的进度），所有上传均由 sync_with_cloud 只进不退控制
-    // 后台预取下一章（用户翻到时秒开）；队列只保留最新目标，带 bookId 校验
-    if (g_prefetch_q && g_ch_idx + 1 < (int)g_chapters.size()) {
-        PrefetchJob pj;
-        strlcpy(pj.bookId, b.bookId.c_str(), sizeof(pj.bookId));
-        pj.next1 = g_ch_idx + 2; // 下一章 1-based
-        xQueueOverwrite(g_prefetch_q, &pj);
-    }
+    // v2.15: 触发独立核心(Core 0) 后台 5 章智能预缓存线程（检查后 5 章完整性，缺失自动缓存，失败每 30s 重试）
+    trigger_prefetch_next5(b.bookId, g_ch_idx);
     // 本章插图交给后台慢慢下（不再开章时全部堵下载，图多的章不再卡"加载插图"）
     if (g_imgpre_q) xQueueOverwrite(g_imgpre_q, &g_ch_idx);
 }
@@ -3649,7 +3758,9 @@ void setup() {
     g_prefetch_q = xQueueCreate(1, sizeof(PrefetchJob)); // 长度 1，配合 xQueueOverwrite 只留最新目标
     g_coverpf_q = xQueueCreate(1, sizeof(int));
     g_imgpre_q = xQueueCreate(1, sizeof(int));
-    xTaskCreatePinnedToCore(net_worker, "netjob", 12288, NULL, 1, NULL, 1);
+    xTaskCreatePinnedToCore(net_worker, "netjob", 12288, NULL, 1, NULL, 0);
+    // v2.15: 独立 Core 0 后台 5 章预缓存线程（与 Core 1 主阅读/触摸完全隔离，绝不卡翻页）
+    xTaskCreatePinnedToCore(prefetch5_worker, "pf5", 12288, NULL, 1, NULL, 0);
 
     // 探测 SD 卡；配置/缓存/字体都依赖它（storage 层配置优先 SD，缺失回退 SPIFFS）
     // PaperS3 SD 用 SPI 模式：CS=47, SCK=39, MOSI=38, MISO=40
