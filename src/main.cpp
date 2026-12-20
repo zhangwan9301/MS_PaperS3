@@ -425,10 +425,10 @@ static void draw_v2_book_placeholder(M5Canvas& dst, int x, int y, int w, int h, 
     }
 }
 
-// 精致状态栏（支持任意画布 & 深色模式）：蓝牙微标 + Wi-Fi + 电量数字 + 圆角电池
+// 精致状态栏（支持任意画布 & 深色模式）：蓝牙微标 + Wi-Fi + 电量数字 + 圆角电池（v2.19 纯黑高对比）
 static int draw_status_icons_to(M5Canvas& dst, int y = 14, bool dark = false) {
-    uint16_t col = dark ? COL_V2_DARK_SUB : COL_V2_DARK_GRAY;
-    uint8_t fg_g = dark ? 170 : 95;
+    uint16_t col = dark ? COL_V2_WHITE : COL_V2_BLACK;
+    uint8_t fg_g = dark ? 255 : 0;
     uint8_t bg_g = dark ? 0 : 255;
 
     // 电池图标
@@ -2778,7 +2778,7 @@ static bool render_page_into(M5Canvas& dst, int page_idx, bool allow_net_img, bo
     bool dark = g_v2.dark_mode;
     uint16_t bg_col    = dark ? COL_V2_BLACK : COL_V2_WHITE;
     uint8_t  bg_g      = dark ? 0 : 255;
-    uint8_t  sub_fg_g  = dark ? 170 : 145;
+    uint8_t  sub_fg_g  = dark ? 255 : 0; // v2.19: 页眉页脚改为纯黑/纯白高对比，快刷下也清晰锐利
     uint16_t track_bg  = dark ? COL_V2_DARK_TRACK : COL_V2_LIGHT_GRAY;
     uint16_t track_fg  = dark ? COL_V2_WHITE : COL_V2_BLACK;
 
@@ -2946,6 +2946,47 @@ static void draw_reader_quick_menu() {
     }
 }
 
+// v2.19 右下角时间自动跳分局部刷新（仅刷右下角 124x40px，绝不闪动正文！）
+static String g_last_drawn_hhmm;
+static String g_prerender_hhmm;
+static void prerender_next_page();
+
+static void refresh_clock_corner_if_minute_changed() {
+    if (g_screen != SCR_READING || g_reader_menu_open || g_pages.empty()) return;
+    static unsigned long last_chk = 0;
+    if (millis() - last_chk < 3000) return;
+    last_chk = millis();
+
+    String now_hm = v2_get_clock_hhmm();
+    if (now_hm == "--:--" || now_hm == g_last_drawn_hhmm) return;
+    g_last_drawn_hhmm = now_hm;
+
+    bool dark = g_v2.dark_mode;
+    uint16_t bg = dark ? COL_V2_BLACK : COL_V2_WHITE;
+    uint8_t fg_g = dark ? 255 : 0;
+    uint8_t bg_g = dark ? 0 : 255;
+
+    const int cw = 124, ch = 40;
+    const int cx = SCREEN_W - 24 - cw;
+    const int cy = SCREEN_H - 58;
+    M5Canvas spr(&M5.Display);
+    spr.setColorDepth(16);
+    if (spr.createSprite(cw, ch)) {
+        spr.fillSprite(bg);
+        int tw = textWidthUI(now_hm);
+        drawTextToCanvas(spr, g_ui_font, now_hm, max(0, cw - 4 - tw), 2, 1, fg_g, bg_g, false);
+        M5.Display.setEpdMode(epd_mode_t::epd_fast);
+        while (M5.Display.displayBusy()) delay(1);
+        spr.pushSprite(cx, cy);
+        spr.deleteSprite();
+    }
+    // 同步刷新预渲染下一页里的时钟（若已预渲染且分钟过期，重新预渲染）
+    if (g_prerender_valid && g_prerender_hhmm != now_hm) {
+        invalidate_prerender();
+        prerender_next_page();
+    }
+}
+
 // 后台预渲染下一页到 8MB PSRAM 画布（触摸优先：若队列里已有新点按则直接让路不阻塞！）
 static void prerender_next_page() {
     g_prerender_valid = false;
@@ -2960,6 +3001,7 @@ static void prerender_next_page() {
         g_prerender_ch = g_ch_idx;
         g_prerender_page = np;
         g_prerender_dark = g_v2.dark_mode;
+        g_prerender_hhmm = v2_get_clock_hhmm();
     }
 }
 
@@ -2969,6 +3011,7 @@ static void render_page(epd_mode_t mode, bool wait) {
     if (!render_page_into(canvas, g_page, true, has_img)) {
         if (!g_pages.empty()) render_page_into(canvas, g_page, true, has_img);
     }
+    g_last_drawn_hhmm = v2_get_clock_hhmm();
     draw_reader_quick_menu();
     draw_popup_menu();
     epd_mode_t real_mode = (has_img && mode == epd_mode_t::epd_fastest) ? epd_mode_t::epd_fast : mode;
@@ -3033,6 +3076,7 @@ static void turn_page(int delta) {
         while (M5.Display.displayBusy()) delay(1);
         next_canvas.pushSprite(0, 0);
         if (do_full) M5.Display.waitDisplay();
+        g_last_drawn_hhmm = g_prerender_hhmm;
         unsigned long t1 = millis();
         progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         prerender_next_page();
@@ -4104,6 +4148,9 @@ void setup() {
 void loop() {
     // v2.3: 后台同步结果到位后，无感跟进手机最新进度并关闭 Wi-Fi 省电
     apply_bg_pull_sync_if_ready();
+
+    // v2.19: 右下角时间每跳 1 分钟自动局部刷新（绝不闪动正文）
+    refresh_clock_corner_if_minute_changed();
 
     // 触摸事件（由 touch_task 高频采集，翻页渲染/刷新期间也不丢）
     TouchPoint pt;
