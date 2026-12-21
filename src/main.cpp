@@ -2073,8 +2073,15 @@ static void show_shelf(bool fast) {
             canvas.drawRoundRect(bx, by, bw, bh, 18, COL_V2_BLACK);
             drawUI("+后台下载", bx + (bw - textWidthUI("+后台下载")) / 2, by + 3);
         }
-        // 精细 2px 进度条 + 百分比
+        // v3.7: 优先按「本地已读章 / 本书总章数」计算真实整书百分比，彻底杜绝云端脏值 83% 污染书架显示！
         int prog = constrain(b.progress, 0, 100);
+        if (cst.total > 0) {
+            int lch = 0, lpg = 0;
+            if (progress_load_local(b.bookId, lch, lpg)) {
+                prog = constrain((int)((long)(lch + 1) * 100 / cst.total), 0, 100);
+                b.progress = prog;
+            }
+        }
         int bar_y = y + ch - 12;
         int bar_w = SCREEN_W - tx0 - 102;
         canvas.fillRoundRect(tx0, bar_y, bar_w, 5, 2, COL_V2_LIGHT_GRAY);
@@ -2289,7 +2296,18 @@ static void render_book_detail() {
     if (author.length()) { drawUIGray(truncate_px(author, SCREEN_W - x0 - 28), x0, y, 95); y += ui_line_h(); }
     if (g_detail.publisher.length()) { drawUIGray(truncate_px(g_detail.publisher, SCREEN_W - x0 - 28), x0, y, 145); y += ui_line_h(); }
 
+    // v3.7: 详情页优先按「已读章 / 总章数」算真实整书进度，与阅读底栏 100% 一致（不再受云端脏值 83% 误导）
     int prog = constrain(b.progress, 0, 100);
+    if (!g_chapters.empty()) {
+        int lch = 0, lpg = 0;
+        if (progress_load_local(b.bookId, lch, lpg)) {
+            prog = constrain((int)((long)(lch + 1) * 100 / (long)g_chapters.size()), 0, 100);
+            b.progress = prog;
+            if (g_book_idx >= 0 && g_book_idx < (int)g_shelf.size() && g_shelf[g_book_idx].bookId == b.bookId) {
+                g_shelf[g_book_idx].progress = prog;
+            }
+        }
+    }
     int bar_y = 278;
     int bar_w = SCREEN_W - x0 - 28;
     canvas.fillRoundRect(x0, bar_y, bar_w, 6, 3, COL_V2_LIGHT_GRAY);
