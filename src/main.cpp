@@ -2531,6 +2531,48 @@ static void render_book_detail() {
     if (g_touch_q) xQueueReset(g_touch_q);
 }
 
+static void continue_reading();
+
+// v3.11: 书架点书直接秒进阅读页，彻底跳过书籍详情页（0ms 内存目录 / 8ms toc.tsv → <0.4s 直出正文）
+static void open_book_and_read(int shelf_idx) {
+    unsigned long t0 = millis();
+    g_book_idx = shelf_idx;
+    g_cur_book = g_shelf[shelf_idx];
+    BookEntry& b = g_cur_book;
+    String err;
+
+    // 若本地尚无目录缓存，先短连 WiFi 拉一次目录
+    if (!(g_chapters_book_id == b.bookId && !g_chapters.empty()) &&
+        !SD.exists(toc_tsv_path(b.bookId).c_str()) &&
+        !SD.exists(toc_cache_path(b.bookId).c_str())) {
+        screen_msg("正在打开...", b.title);
+        WifiLease lease;
+        lease.acquire(4000);
+        if (!fetch_toc(b.bookId, err)) {
+            Serial.println("[错误] 目录: " + err);
+            if (err.indexOf("-2012") >= 0 && WR.rtDead()) {
+                screen_msg("登录已过期", "点按屏幕扫码登录");
+                wait_tap(60000);
+                if (do_qr_login()) open_book_and_read(shelf_idx);
+                else show_shelf(true);
+                return;
+            }
+            screen_msg("目录获取失败", err);
+            delay(1200);
+            show_shelf(true);
+            return;
+        }
+    } else if (!fetch_toc(b.bookId, err)) {
+        screen_msg("目录读取失败", err);
+        delay(1000);
+        show_shelf(true);
+        return;
+    }
+
+    Serial.printf("[秒开阅读] 《%s》目录就绪 %d 章 (%lu ms)\n", b.title.c_str(), g_chapters.size(), millis() - t0);
+    continue_reading();
+}
+
 static void open_book_detail(int shelf_idx) {
     unsigned long t0 = millis();
     g_book_idx = shelf_idx;
@@ -4459,8 +4501,8 @@ static void handle_shelf_touch(int x, int y) {
             show_shelf(true);
             return;
         }
-        Serial.printf("[触摸] 详情 %d. %s\n", idx + 1, g_shelf[idx].title.c_str());
-        open_book_detail(idx);
+        Serial.printf("[触摸] 直进阅读 %d. %s\n", idx + 1, g_shelf[idx].title.c_str());
+        open_book_and_read(idx);
     }
 }
 
@@ -4522,7 +4564,7 @@ static void handle_reading_touch(const TouchPoint& pt) {
             if (x < 140) {
                 g_reader_menu_open = false;
                 if (storage_sd_ok()) SD.remove("/weread/state.json");
-                show_shelf();
+                show_shelf(true); // v3.11: 回书架改用快刷，避免 1.7s 慢刷吃掉后续点击
                 return;
             }
             if (x >= SCREEN_W - 204 && x < SCREEN_W - 108) {
