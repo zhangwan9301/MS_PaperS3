@@ -2164,13 +2164,116 @@ static String toc_cache_path(const String& bookId) {
     return book_cache_dir(bookId) + "/toc.json"; // 按书分目录（早期平铺文件已废弃）
 }
 
+static String toc_tsv_path(const String& bookId) {
+    return book_cache_dir(bookId) + "/toc.tsv"; // v3.9: 极速纯文本目录缓存（1471章解析仅 ~8ms，免 JSON DOM 树！）
+}
+
+static void toc_tsv_save(const String& bookId, const std::vector<ChapterEntry>& chs, const String& format) {
+    if (!storage_sd_ok() || chs.empty()) return;
+    std::string out;
+    out.reserve(chs.size() * 48 + 32);
+    out += "T1\t";
+    out.append(format.c_str(), format.length());
+    out += '\n';
+    char idx_buf[16];
+    for (const auto& ce : chs) {
+        out.append(ce.chapterUid.c_str(), ce.chapterUid.length());
+        out += '\t';
+        int n = snprintf(idx_buf, sizeof(idx_buf), "%d", ce.chapterIdx);
+        out.append(idx_buf, n);
+        out += '\t';
+        for (size_t k = 0; k < ce.title.length(); k++) {
+            char c = ce.title[k];
+            out += (c == '\t' || c == '\r' || c == '\n') ? ' ' : c;
+        }
+        out += '\t';
+        out.append(ce.tar.c_str(), ce.tar.length());
+        out += '\n';
+    }
+    String path = toc_tsv_path(bookId);
+    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
+    String tmp = path + ".tmp";
+    File w = SD.open(tmp.c_str(), "w");
+    if (w) {
+        size_t wn = w.write((const uint8_t*)out.data(), out.size());
+        w.flush(); w.close();
+        if (wn == out.size()) {
+            if (SD.exists(path.c_str())) SD.remove(path.c_str());
+            SD.rename(tmp.c_str(), path.c_str());
+        } else {
+            SD.remove(tmp.c_str());
+        }
+    }
+    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
+}
+
+static bool toc_tsv_load(const String& bookId, std::vector<ChapterEntry>& out, String& format) {
+    if (!storage_sd_ok()) return false;
+    File f = SD.open(toc_tsv_path(bookId), "r");
+    if (!f) return false;
+    size_t sz = f.size();
+    if (sz < 4 || sz > 2 * 1024 * 1024) { f.close(); return false; }
+    char* buf = (char*)ps_malloc(sz + 1);
+    if (!buf) buf = (char*)malloc(sz + 1);
+    if (!buf) { f.close(); return false; }
+    size_t rn = f.read((uint8_t*)buf, sz);
+    f.close();
+    buf[rn] = '\0';
+
+    size_t pos = 0;
+    size_t nl = 0;
+    while (nl < rn && buf[nl] != '\n') nl++;
+    if (nl < 3 || buf[0] != 'T' || buf[1] != '1' || buf[2] != '\t') { free(buf); return false; }
+    size_t flen = nl - 3;
+    if (flen > 0 && buf[3 + flen - 1] == '\r') flen--;
+    format = "";
+    if (flen > 0) format.concat(buf + 3, (unsigned int)flen);
+    pos = (nl < rn) ? (nl + 1) : rn;
+
+    out.clear();
+    out.reserve(1024);
+    while (pos < rn) {
+        size_t le = pos;
+        while (le < rn && buf[le] != '\n') le++;
+        size_t e = le;
+        if (e > pos && buf[e - 1] == '\r') e--;
+        // fields: uid \t idx \t title \t tar
+        const char* p = buf + pos;
+        size_t len = e - pos;
+        const char* t1 = (const char*)memchr(p, '\t', len);
+        if (t1) {
+            size_t r1 = len - (size_t)(t1 - p) - 1;
+            const char* t2 = (const char*)memchr(t1 + 1, '\t', r1);
+            if (t2) {
+                size_t r2 = len - (size_t)(t2 - p) - 1;
+                const char* t3 = (const char*)memchr(t2 + 1, '\t', r2);
+                ChapterEntry ce;
+                ce.chapterUid.concat(p, (unsigned int)(t1 - p));
+                ce.chapterIdx = atoi(t1 + 1);
+                if (t3) {
+                    ce.title.concat(t2 + 1, (unsigned int)(t3 - (t2 + 1)));
+                    size_t tar_len = (size_t)((p + len) - (t3 + 1));
+                    if (tar_len > 0) ce.tar.concat(t3 + 1, (unsigned int)tar_len);
+                } else {
+                    ce.title.concat(t2 + 1, (unsigned int)((p + len) - (t2 + 1)));
+                }
+                if (ce.chapterUid.length()) out.push_back(std::move(ce));
+            }
+        }
+        pos = (le < rn) ? (le + 1) : rn;
+    }
+    free(buf);
+    return !out.empty();
+}
+
 static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out, String& format) {
     if (!storage_sd_ok()) return false;
+    // v3.9: 优先走极速 toc.tsv (~8ms)，缺失时兼容旧 toc.json 并自动升级为 toc.tsv！
+    if (toc_tsv_load(bookId, out, format)) return true;
     File f = SD.open(toc_cache_path(bookId), "r");
     if (!f) return false;
     size_t sz = f.size();
     if (sz == 0 || sz > 2 * 1024 * 1024) { f.close(); return false; }
-    // v3.6: 一次性整块读入 PSRAM 再解析（150KB 目录从 2500ms 逐字节 SPI 提速至 ~30ms！）
     char* buf = (char*)ps_malloc(sz + 1);
     if (!buf) buf = (char*)malloc(sz + 1);
     JsonDocument doc;
@@ -2185,7 +2288,7 @@ static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out,
         e = deserializeJson(doc, f);
         f.close();
     }
-    if (e) { out.clear(); return false; } // 失败必须清空，防"当前书=A、目录=B"错位
+    if (e) { out.clear(); return false; }
     format = doc["f"] | "";
     out.clear();
     JsonArray arr = doc["c"].as<JsonArray>();
@@ -2198,6 +2301,7 @@ static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out,
         ce.tar        = c["tar"].as<String>();
         if (ce.chapterUid.length()) out.push_back(ce);
     }
+    if (!out.empty()) toc_tsv_save(bookId, out, format);
     return !out.empty();
 }
 
@@ -2212,6 +2316,7 @@ static void toc_cache_save(const String& bookId, const std::vector<ChapterEntry>
         if (ce.tar.length()) c["tar"] = ce.tar;
     }
     sd_atomic_write_json(toc_cache_path(bookId), doc);
+    toc_tsv_save(bookId, chs, format);
 }
 
 static String g_chapters_book_id; // v3.6: 记住内存中 g_chapters 归属的 bookId，重复点同一本书 0ms 复用！
@@ -2396,6 +2501,7 @@ static void render_book_detail() {
 }
 
 static void open_book_detail(int shelf_idx) {
+    unsigned long t0 = millis();
     g_book_idx = shelf_idx;
     g_cur_book = g_shelf[shelf_idx];
     BookEntry& b = g_cur_book;
@@ -2433,8 +2539,9 @@ static void open_book_detail(int shelf_idx) {
         if (g_touch_q) xQueueReset(g_touch_q);
         return;
     }
-    Serial.printf("[详情] 《%s》 %d 章 评论 %d 条\n", b.title.c_str(), g_chapters.size(), g_reviews.size());
+    Serial.printf("[详情] 《%s》 %d 章 评论 %d 条 (加载耗时 %lu ms)\n", b.title.c_str(), g_chapters.size(), g_reviews.size(), millis() - t0);
     render_book_detail();
+    Serial.printf("[详情] 渲染总耗时 %lu ms\n", millis() - t0);
 }
 
 // ---------- 打开书 / 章 ----------
@@ -4320,11 +4427,6 @@ static void handle_shelf_touch(int x, int y) {
             return;
         }
         Serial.printf("[触摸] 详情 %d. %s\n", idx + 1, g_shelf[idx].title.c_str());
-        // v3.6: 毫秒级点击视觉反馈（局部快刷黑框提示“已点中”，杜绝误以为没识别而连点！）
-        M5.Display.setEpdMode(epd_mode_t::epd_fastest);
-        M5.Display.drawRoundRect(16, ry, SCREEN_W - 32, row_h - 8, 10, TFT_BLACK);
-        M5.Display.drawRoundRect(17, ry + 1, SCREEN_W - 34, row_h - 10, 9, TFT_BLACK);
-        M5.Display.display(14, ry - 2, SCREEN_W - 28, row_h);
         open_book_detail(idx);
     }
 }
