@@ -3916,31 +3916,36 @@ static void handle_toc_touch(int x, int y) {
     if (y < 64 && x >= 180 && x <= 258) {
         Serial.println("[书架] 用户点击刷新书架");
         screen_msg("正在同步书架...", "拉取手机新导入的书籍");
-        bool opened_wifi = false;
-        if (WiFi.status() == WL_CONNECTED || ensure_wifi_short_connect(opened_wifi)) {
-            if (WR.hasValidCookie()) WR.tryRenew();
-            String err;
-            net_lock();
-            std::vector<BookEntry> fresh;
-            bool ok = weread_api::getBookshelf(fresh, err) && !fresh.empty();
-            if (ok) {
-                g_shelf = fresh;
-                g_offline_mode = false;
-            }
-            net_unlock();
-            if (ok) {
-                sort_shelf_recent();
-                shelf_cache_save();
-                Serial.printf("[书架] 刷新成功，共 %d 本\n", (int)g_shelf.size());
+        bool prev_pause = g_pf5_paused;
+        g_pf5_paused = true; // v2.28: 暂停后台下载让路，立刻释放 net_lock()
+        {
+            WifiLease lease;
+            if (lease.acquire(4500)) {
+                String err;
+                net_lock(); // v2.28: WR.tryRenew() 必须在 net_lock() 内，杜绝与 Core 0 同时操作 WR 死锁！
+                if (WR.hasValidCookie()) WR.tryRenew();
+                std::vector<BookEntry> fresh;
+                bool ok = weread_api::getBookshelf(fresh, err) && !fresh.empty();
+                if (ok) {
+                    g_shelf = fresh;
+                    g_offline_mode = false;
+                }
+                net_unlock();
+                if (ok) {
+                    sort_shelf_recent();
+                    shelf_cache_save();
+                    g_boot_shelf_synced = true;
+                    Serial.printf("[书架] 刷新成功，共 %d 本\n", (int)g_shelf.size());
+                } else {
+                    screen_msg("书架刷新失败", err, "已保留本地书架");
+                    delay(1200);
+                }
             } else {
-                screen_msg("书架刷新失败", err, "已保留本地书架");
-                delay(1200);
+                screen_msg("WiFi 未连接", "无法刷新云端书架");
+                delay(1000);
             }
-            if (opened_wifi) wifi_release(false);
-        } else {
-            screen_msg("WiFi 未连接", "无法刷新云端书架");
-            delay(1000);
         }
+        g_pf5_paused = prev_pause;
         show_shelf();
         return;
     }
@@ -3984,31 +3989,36 @@ static void handle_shelf_touch(int x, int y) {
     if (y < 64 && x >= 180 && x <= 258) {
         Serial.println("[书架] 用户点击刷新书架");
         screen_msg("正在同步书架...", "拉取手机新导入的书籍");
-        bool opened_wifi = false;
-        if (WiFi.status() == WL_CONNECTED || ensure_wifi_short_connect(opened_wifi)) {
-            if (WR.hasValidCookie()) WR.tryRenew();
-            String err;
-            net_lock();
-            std::vector<BookEntry> fresh;
-            bool ok = weread_api::getBookshelf(fresh, err) && !fresh.empty();
-            if (ok) {
-                g_shelf = fresh;
-                g_offline_mode = false;
-            }
-            net_unlock();
-            if (ok) {
-                sort_shelf_recent();
-                shelf_cache_save();
-                Serial.printf("[书架] 刷新成功，共 %d 本\n", (int)g_shelf.size());
+        bool prev_pause = g_pf5_paused;
+        g_pf5_paused = true; // v2.28: 暂停后台下载让路，立刻释放 net_lock()
+        {
+            WifiLease lease;
+            if (lease.acquire(4500)) {
+                String err;
+                net_lock(); // v2.28: WR.tryRenew() 必须在 net_lock() 内，杜绝与 Core 0 同时操作 WR 死锁！
+                if (WR.hasValidCookie()) WR.tryRenew();
+                std::vector<BookEntry> fresh;
+                bool ok = weread_api::getBookshelf(fresh, err) && !fresh.empty();
+                if (ok) {
+                    g_shelf = fresh;
+                    g_offline_mode = false;
+                }
+                net_unlock();
+                if (ok) {
+                    sort_shelf_recent();
+                    shelf_cache_save();
+                    g_boot_shelf_synced = true;
+                    Serial.printf("[书架] 刷新成功，共 %d 本\n", (int)g_shelf.size());
+                } else {
+                    screen_msg("书架刷新失败", err, "已保留本地书架");
+                    delay(1200);
+                }
             } else {
-                screen_msg("书架刷新失败", err, "已保留本地书架");
-                delay(1200);
+                screen_msg("WiFi 未连接", "无法刷新云端书架");
+                delay(1000);
             }
-            if (opened_wifi) wifi_release(false);
-        } else {
-            screen_msg("WiFi 未连接", "无法刷新云端书架");
-            delay(1000);
         }
+        g_pf5_paused = prev_pause;
         show_shelf();
         return;
     }
