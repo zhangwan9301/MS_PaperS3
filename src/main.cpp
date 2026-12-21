@@ -940,11 +940,16 @@ static volatile int      g_pf5_ch_idx = -1;
 static volatile bool     g_pf5_paused = false;
 static char              g_pf5_book[48] = {0};
 
+static volatile bool g_pf5_active_running = false; // v3.14: 正在缓存同一本书时切章绝不打断重扫目录！
+
 static void trigger_prefetch_next5(const String& bookId, int ch_idx) {
     if (!bookId.length() || ch_idx < 0) return;
+    bool same_book = (strcmp(g_pf5_book, bookId.c_str()) == 0);
     strlcpy(g_pf5_book, bookId.c_str(), sizeof(g_pf5_book));
     g_pf5_ch_idx = ch_idx;
-    g_pf5_seq++;
+    if (!same_book || !g_pf5_active_running) {
+        g_pf5_seq++;
+    }
 }
 
 static volatile bool g_bg_sync_running = false;
@@ -1397,6 +1402,7 @@ static void net_actor_worker(void*) {
             book_save_count_file(bp.bookId, exact_cached, total);
             g_shelf_stat_updated = true;
 
+            g_pf5_active_running = bp.is_active;
             int done_cnt = 0;
             bool book_failed = false;
 
@@ -1476,6 +1482,7 @@ static void net_actor_worker(void*) {
                 }
             }
 
+            g_pf5_active_running = false;
             if (!book_failed && done_cnt == total) {
                 book_download_done_mark(bp.bookId, total);
                 Serial.printf("[全书架同步] 《%s》全本 %d 章已全部静默缓存完毕！\n", bp.title.c_str(), total);
@@ -3500,6 +3507,7 @@ static bool try_restore_reading() {
 }
 
 static void open_chapter(int ch_idx, int page) {
+    unsigned long t0 = millis();
     if (!g_cur_book.bookId.length() || ch_idx < 0 || ch_idx >= (int)g_chapters.size()) return;
     invalidate_prerender();
     BookEntry& b = g_cur_book;
@@ -3557,13 +3565,12 @@ static void open_chapter(int ch_idx, int page) {
     g_screen = SCR_READING;
     Serial.printf("[分页] 共 %d 页，起始第 %d 页\n", g_pages.size(), g_page + 1);
     epd_mode_t ch_mode = (g_v2.refresh_mode == 3) ? epd_mode_t::epd_quality : epd_mode_t::epd_fast;
-    render_page(ch_mode, true); // v3.13: 换章改快刷（0.4s 代替 1.7s 慢刷）
-    if (g_touch_q) xQueueReset(g_touch_q);      // 丢弃拉取/渲染期间的点按
-    progress_save_local(b.bookId, g_ch_idx, g_page);
-    // v2.15: 触发独立核心(Core 0) 后台 5 章智能预缓存线程（检查后 5 章完整性，缺失自动缓存，失败每 30s 重试）
+    render_page(ch_mode, false); // v3.14: 换章异步推屏 + 延迟预渲染 + 异步落盘，缓存命中时 <0.35s 秒换章！
+    if (g_touch_q) xQueueReset(g_touch_q);
+    progress_mark_dirty();
     trigger_prefetch_next5(b.bookId, g_ch_idx);
-    // 本章插图交给后台慢慢下（不再开章时全部堵下载，图多的章不再卡"加载插图"）
     if (g_imgpre_q) xQueueOverwrite(g_imgpre_q, &g_ch_idx);
+    Serial.printf("[换章总耗时] ch=%d 缓存=%d 耗时 %lu ms\n", ch_idx + 1, (int)from_cache, millis() - t0);
 }
 
 // ---------- 正文分页（图文混排，像素级；段首缩进两字符 + 段间距） ----------
@@ -3864,7 +3871,11 @@ static void render_page(epd_mode_t mode, bool wait) {
     draw_popup_menu();
     epd_mode_t real_mode = (has_img && mode == epd_mode_t::epd_fastest) ? epd_mode_t::epd_fast : mode;
     if (wait) epd_flush(real_mode); else epd_flush_async(real_mode);
-    if (!g_reader_menu_open) prerender_next_page();
+    // v3.14: 统一延迟 180ms 在 loop() 空闲时预渲染下一页，不再同步阻塞换章与首次开书！
+    if (!g_reader_menu_open) {
+        g_prerender_valid = false;
+        g_prerender_due_ms = millis() + 180;
+    }
 }
 
 // 翻页：优先命中 PSRAM 预渲染画布（0ms 绘制 + epd_fastest 瞬时推屏）；平时翻页零联网极度省电
