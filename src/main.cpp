@@ -1111,6 +1111,29 @@ static void net_actor_worker(void*) {
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
+        // v3.1: 不论是否连网/电量如何，先把书架上缺 count.txt 的书做一次 0.3s 纯本地统计并刷新书架显示！
+        {
+            std::vector<String> ids;
+            net_lock();
+            for (size_t i = 0; i < g_shelf.size(); i++) {
+                if (g_shelf[i].bookId.length()) ids.push_back(String(g_shelf[i].bookId.c_str()));
+            }
+            net_unlock();
+            bool any_newly_scanned = false;
+            for (size_t i = 0; i < ids.size(); i++) {
+                bool need_sc = true;
+                if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    auto it = g_cache_stats.find(ids[i]);
+                    if (it != g_cache_stats.end() && (it->second.full_scanned || it->second.done)) need_sc = false;
+                    xSemaphoreGive(g_stat_mtx);
+                }
+                if (need_sc) {
+                    book_get_cache_stat(ids[i], false, true);
+                    any_newly_scanned = true;
+                }
+            }
+            if (any_newly_scanned) g_shelf_stat_updated = true;
+        }
         // v3.0 低电量保护：只读 Core 1 采样的原子缓存变量，绝不跨核碰 I2C 总线！
         int batt = g_cached_batt;
         bool charging = g_cached_charging;
@@ -1578,24 +1601,34 @@ static BookCacheStat book_get_cache_stat(const String& bookId, bool force_rescan
                 st.full_scanned = true;
             } else if (allow_dir_scan) {
                 // 仅允许 Core 0 后台线程做一次目录遍历，算完写入 count.txt 以后永不再扫
+                int toc_total = 0;
+                {
+                    std::vector<ChapterEntry> tchs; String tfmt;
+                    if (toc_cache_load(bookId, tchs, tfmt)) toc_total = (int)tchs.size();
+                }
                 File d = SD.open(dir_path.c_str());
                 if (d) {
                     File e;
+                    int sc = 0;
                     while ((e = d.openNextFile())) {
                         if (!e.isDirectory()) {
                             String fn = e.name();
                             if (fn.endsWith(".blk")) st.cached++;
                         }
                         e.close();
-                        vTaskDelay(1); // 让出 CPU/SPI 总线，绝不抢占 UI！
+                        if ((++sc & 15) == 0) vTaskDelay(1); // 每 16 个文件让出 CPU/SPI 总线，绝不触发 task_wdt！
                     }
                     d.close();
                 }
+                st.total = toc_total;
                 st.full_scanned = true;
-                book_save_count_file(bookId, st.cached);
+                book_save_count_file(bookId, st.cached, st.total);
             } else {
-                // UI 线程快速判断：若目录里已有 toc.json 说明已有下载进度，标 -1 等后台算精确章数
-                if (SD.exists((dir_path + "/toc.json").c_str())) st.cached = -1;
+                // UI 线程快速判断：若目录里已有 toc.json 说明已有下载进度，标 -1 并立刻唤醒 Core 0 在 0.3s 内算完精确章数！
+                if (SD.exists((dir_path + "/toc.json").c_str())) {
+                    st.cached = -1;
+                    g_pf5_seq++;
+                }
             }
         }
     } else {
@@ -4657,6 +4690,7 @@ void setup() {
     if (g_touch_q) xQueueReset(g_touch_q); // 清掉启动期间的点按
     if (!try_restore_reading()) show_shelf(); // 有睡眠标记则直接回上次阅读页
     g_last_activity = millis();
+    g_pf5_seq++; // v3.1: 开机后唤醒 NetActor 执行一次本地章数统计 + 已有进度续传
     g_boot_done = true; // v2.25: setup 彻底完成，放行 Core 0 后台线程
 }
 
