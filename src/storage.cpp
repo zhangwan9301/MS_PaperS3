@@ -3,13 +3,27 @@
 #include <SD.h>
 #include <SPIFFS.h>
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #define SD_DEBUG_LOG_PATH "/weread/debug.log"
 #define SD_DEBUG_LOG_MAX  (64 * 1024) // 超了清零重写，防无限膨胀
 
 static bool g_sd = false;
+static SemaphoreHandle_t g_global_sd_mtx = nullptr;
 
-void storage_note_sd(bool mounted) { g_sd = mounted; }
+void sd_lock() {
+    if (!g_global_sd_mtx) g_global_sd_mtx = xSemaphoreCreateRecursiveMutex();
+    if (g_global_sd_mtx) xSemaphoreTakeRecursive(g_global_sd_mtx, portMAX_DELAY);
+}
+void sd_unlock() {
+    if (g_global_sd_mtx) xSemaphoreGiveRecursive(g_global_sd_mtx);
+}
+
+void storage_note_sd(bool mounted) {
+    if (!g_global_sd_mtx) g_global_sd_mtx = xSemaphoreCreateRecursiveMutex();
+    g_sd = mounted;
+}
 bool storage_sd_ok() { return g_sd; }
 
 File open_config_read() {

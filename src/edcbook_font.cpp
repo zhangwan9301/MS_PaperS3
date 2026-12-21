@@ -1,5 +1,6 @@
 // edcbook_font.cpp — EDCBook .bin 字体解析实现
 #include "edcbook_font.h"
+#include "storage.h"
 #include <esp_heap_caps.h>
 
 EdcFont EDCFONT;
@@ -19,8 +20,10 @@ uint32_t EdcFont::nextCodepoint(const uint8_t*& p) {
 
 bool EdcFont::readAt(uint32_t off, uint8_t* buf, size_t n) {
     if (!file_) return false;
-    if (!file_.seek(off)) return false;
-    return file_.read(buf, n) == n;
+    sd_lock(); // v3.13: 跨核锁住 SD/SPI 总线，杜绝 Core 0 写缓存时打坏字库霍夫曼位流导致乱码！
+    bool ok = file_.seek(off) && (file_.read(buf, n) == n);
+    sd_unlock();
+    return ok;
 }
 
 bool EdcFont::load(const char* path) {

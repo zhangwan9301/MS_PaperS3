@@ -761,7 +761,7 @@ static bool sd_atomic_write_json(const String& path, const JsonDocument& doc) {
     std::string buf;
     serializeJson(doc, buf);
     if (buf.empty()) return false;
-    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
+    sd_lock();
     String tmp = path + ".tmp";
     File w = SD.open(tmp.c_str(), "w");
     bool ok = false;
@@ -776,13 +776,13 @@ static bool sd_atomic_write_json(const String& path, const JsonDocument& doc) {
             SD.remove(tmp.c_str());
         }
     }
-    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
+    sd_unlock();
     return ok;
 }
 
 static bool sd_atomic_write_text(const String& path, const String& content) {
     if (!storage_sd_ok()) return false;
-    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
+    sd_lock();
     String tmp = path + ".tmp";
     File w = SD.open(tmp.c_str(), "w");
     bool ok = false;
@@ -797,7 +797,7 @@ static bool sd_atomic_write_text(const String& path, const String& content) {
             SD.remove(tmp.c_str());
         }
     }
-    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
+    sd_unlock();
     return ok;
 }
 
@@ -1552,16 +1552,18 @@ static String blocks_cache_path(const String& bookId, const String& chapterUid) 
 
 static bool blocks_cache_load(const String& bookId, const String& chapterUid, std::vector<ContentBlock>& out) {
     if (!storage_sd_ok()) return false;
+    sd_lock();
     File f = SD.open(blocks_cache_path(bookId, chapterUid), "r");
-    if (!f) return false;
+    if (!f) { sd_unlock(); return false; }
     size_t sz = f.size();
-    if (sz < 3 || sz > 2 * 1024 * 1024) { f.close(); return false; }
+    if (sz < 3 || sz > 2 * 1024 * 1024) { f.close(); sd_unlock(); return false; }
     // v3.8: 一次性整块读入 PSRAM 再内存解析（每章 20,000 次逐字节 f.read() → 1 次 bulk 读，耗时从 ~400ms 降至 ~3ms！）
     char* buf = (char*)ps_malloc(sz + 1);
     if (!buf) buf = (char*)malloc(sz + 1);
-    if (!buf) { f.close(); return false; }
+    if (!buf) { f.close(); sd_unlock(); return false; }
     size_t rn = f.read((uint8_t*)buf, sz);
     f.close();
+    sd_unlock();
     buf[rn] = '\0';
 
     size_t pos = 0;
@@ -1841,7 +1843,7 @@ static void blocks_cache_save(const String& bookId, const String& chapterUid, co
             out_buf += '\n';
         }
     }
-    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
+    sd_lock();
     SD.mkdir(SD_WEREAD_DIR);
     SD.mkdir(SD_CACHE_DIR);
     String path = blocks_cache_path(bookId, chapterUid);
@@ -1860,7 +1862,7 @@ static void blocks_cache_save(const String& bookId, const String& chapterUid, co
             SD.remove(tmp.c_str());
         }
     }
-    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
+    sd_unlock();
     if (!ok) return;
     if (!existed) {
         int new_cnt = -1, cur_tot = 0;
@@ -3549,11 +3551,13 @@ static void open_chapter(int ch_idx, int page) {
     Serial.printf("[正文] 《%s》%s %d 块%s\n", b.title.c_str(), ch.title.c_str(), g_blocks.size(),
                   from_cache ? "（缓存）" : "");
     paginate_current();
-    g_page = constrain(page, 0, (int)g_pages.size() - 1);
+    // v3.13: page < 0 表示反翻上一章直接落到最后一页！
+    g_page = (page < 0) ? max(0, (int)g_pages.size() - 1) : constrain(page, 0, max(0, (int)g_pages.size() - 1));
     g_fast_count = 0;
     g_screen = SCR_READING;
     Serial.printf("[分页] 共 %d 页，起始第 %d 页\n", g_pages.size(), g_page + 1);
-    render_page(epd_mode_t::epd_quality, true); // 章首页全刷（顺带清残影）
+    epd_mode_t ch_mode = (g_v2.refresh_mode == 3) ? epd_mode_t::epd_quality : epd_mode_t::epd_fast;
+    render_page(ch_mode, true); // v3.13: 换章改快刷（0.4s 代替 1.7s 慢刷）
     if (g_touch_q) xQueueReset(g_touch_q);      // 丢弃拉取/渲染期间的点按
     progress_save_local(b.bookId, g_ch_idx, g_page);
     // v2.15: 触发独立核心(Core 0) 后台 5 章智能预缓存线程（检查后 5 章完整性，缺失自动缓存，失败每 30s 重试）
@@ -3883,7 +3887,7 @@ static void turn_page(int delta) {
     } else if (np < 0) {
         if (g_ch_idx > 0) {
             invalidate_prerender();
-            open_chapter(g_ch_idx - 1);
+            open_chapter(g_ch_idx - 1, -1); // v3.13: 反翻上一章自动落到上一章最后一页
             return;
         }
         if (g_page == 0) return;

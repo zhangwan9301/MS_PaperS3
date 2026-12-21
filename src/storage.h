@@ -12,6 +12,10 @@
 void storage_note_sd(bool mounted);
 bool storage_sd_ok();
 
+// v3.13 全局 SD/SPI 总线递归互斥锁（跨核保护字库读、正文读与后台缓存写，杜绝双核同抢 FSPI 导致乱码！）
+void sd_lock();
+void sd_unlock();
+
 // 打开配置文件：读时 SD 优先、缺失回退 SPIFFS（兼容旧配置）；写时 SD 在就只写 SD
 File open_config_read();
 File open_config_write();
