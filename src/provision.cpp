@@ -222,9 +222,14 @@ static bool save_wifi_config(const String& ssid, const String& pass) {
     return true;
 }
 
-// ---------------- 门户入口（永不返回，成功后重启） ----------------
-void run_provisioning_portal(void (*ui)(const String&, const String&, const String&), const char* boot_error) {
+// ---------------- 门户入口（支持 cancel_cb 随时取消返回，成功后保存并重启） ----------------
+void run_provisioning_portal(void (*ui)(const String&, const String&, const String&),
+                             const char* boot_error,
+                             bool (*cancel_cb)()) {
     g_ui = ui;
+    g_state = ST_IDLE;
+    g_ui_state = ST_IDLE;
+    g_ok_ms = 0;
     Serial.println("[prov] 进入配网门户");
     SPIFFS.begin(true); // 兜底：确保无 SD 时配置可写
 
@@ -261,6 +266,14 @@ void run_provisioning_portal(void (*ui)(const String&, const String&, const Stri
     WiFi.scanNetworks(true); // 启动即 kick 一轮异步扫描，首个 /scan 不必等太久
 
     while (true) {
+        if (cancel_cb && cancel_cb()) {
+            Serial.println("[prov] 用户点击返回，退出配网门户");
+            g_dns.stop();
+            g_server.stop();
+            WiFi.softAPdisconnect(true);
+            WiFi.mode(WIFI_STA);
+            return;
+        }
         g_dns.processNextRequest();
         g_server.handleClient();
 

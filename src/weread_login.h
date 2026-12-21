@@ -8,5 +8,6 @@ namespace weread_login {
 // msg(l1,l2,l3): 由 main.cpp 提供，显示 3 行消息
 bool run(std::function<void(const String& url, const String& status)> render_qr,
          std::function<void(const String&, const String&, const String&)> msg,
-         unsigned long timeout_ms = 240000);
+         unsigned long timeout_ms = 240000,
+         std::function<bool()> cancel_cb = nullptr);
 }

@@ -24,7 +24,8 @@ static String resp_head(const HttpResponse& r, size_t n = 160) {
 
 bool run(std::function<void(const String& url, const String& status)> render_qr,
          std::function<void(const String&, const String&, const String&)> msg,
-         unsigned long timeout_ms) {
+         unsigned long timeout_ms,
+         std::function<bool()> cancel_cb) {
 
     // ---- 1. 获取登录 uid ----
     // 注意 HttpResponse 禁止拷贝，只能移动；数据可能在 PSRAM，必须用 data()/length()
@@ -63,11 +64,14 @@ bool run(std::function<void(const String& url, const String& status)> render_qr,
     bool ok_login = false;
     String vid, token;
     while (millis() - start < timeout_ms) {
+        if (cancel_cb && cancel_cb()) {
+            Serial.println("[login] 用户点击返回，取消扫码登录");
+            return false;
+        }
         HttpResponse pr = WR.get(String(WEREAD_HOST_WEB) + "/api/auth/getLoginInfo?uid=" + uid + "&otp=");
         if (!pr.ok()) {
-            // HTTP 层失败（非 2xx/网络错误）不算致命，继续轮询
             Serial.printf("[login] 轮询 HTTP 失败 status=%d err=%s，继续\n", pr.status, pr.error.c_str());
-            delay(2000);
+            for (int k = 0; k < 20; k++) { if (cancel_cb && cancel_cb()) return false; delay(100); }
             continue;
         }
         JsonDocument pdoc;
@@ -106,7 +110,7 @@ bool run(std::function<void(const String& url, const String& status)> render_qr,
             msg("登录失败", logic, "点按重试");
             return false;
         }
-        delay(2000);
+        for (int k = 0; k < 20; k++) { if (cancel_cb && cancel_cb()) return false; delay(100); }
     }
 
     if (!ok_login) {

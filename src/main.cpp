@@ -54,6 +54,7 @@ static BookEntry g_cur_book; // 当前书（开书时从书架复制；快速恢
 // ---------- 阅读器状态 ----------
 enum Screen { SCR_SHELF, SCR_BOOK, SCR_READING, SCR_FONT, SCR_TOC, SCR_SETTINGS };
 static Screen g_screen = SCR_SHELF;
+static Screen g_settings_return_screen = SCR_READING; // v2.21: 记录从书架还是阅读页进的设置，点返回准确回去
 static bool g_reader_menu_open = false;      // v2: 沉浸阅读页底部快捷菜单开关
 static unsigned long g_last_auto_turn_ms = 0; // v2: 自动翻页计时
 static int  g_cur_rotation = 0;              // v2: 当前屏幕方向 (0=正握, 2=180°倒握)
@@ -528,19 +529,67 @@ static void splash_status(const String& text) {
     epd_flush(epd_mode_t::epd_fast);
 }
 
-// ---------- 二维码登录页 ----------
-// weread_login 模块的 render_qr 回调：把 url 画成二维码 + 状态文字
+// ---------- v2.21 带「‹ 取消返回」按钮的 WiFi 配网门户封装 ----------
+static bool g_prov_cancelled = false;
+static void prov_screen_msg(const String& line1, const String& line2 = "", const String& line3 = "") {
+    canvas.fillSprite(COL_V2_WHITE);
+    // 顶部明确返回栏
+    drawUIBold("‹ 取消返回", 24, 18);
+    canvas.drawFastHLine(24, 66, SCREEN_W - 48, COL_V2_BLACK);
+
+    drawUIBold(line1, 28, 120);
+    if (line2.length()) drawUI(line2, 28, 200);
+    if (line3.length()) drawUI(line3, 28, 270);
+
+    canvas.drawFastHLine(28, 360, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
+    drawUI("1. 手机连热点 PaperS3-阅读器", 28, 396);
+    drawUI("2. 浏览器打开 192.168.4.1 配网", 28, 452);
+    drawUI("3. 点左上角「取消返回」随时退出", 28, 508);
+    epd_flush(epd_mode_t::epd_fast);
+}
+static bool prov_cancel_check() {
+    TouchPoint pt;
+    while (g_touch_q && xQueueReceive(g_touch_q, &pt, 0) == pdTRUE) {
+        if (pt.y < 84) {
+            g_prov_cancelled = true;
+            return true;
+        }
+    }
+    return false;
+}
+static void open_wifi_portal(const char* boot_error = "") {
+    g_prov_cancelled = false;
+    if (g_touch_q) xQueueReset(g_touch_q);
+    run_provisioning_portal(prov_screen_msg, boot_error, prov_cancel_check);
+    if (g_touch_q) xQueueReset(g_touch_q);
+}
+
+// ---------- 二维码登录页（带「‹ 取消返回」按钮） ----------
+static bool g_qr_cancelled = false;
+static bool qr_cancel_check() {
+    TouchPoint pt;
+    while (g_touch_q && xQueueReceive(g_touch_q, &pt, 0) == pdTRUE) {
+        if (pt.y < 80) {
+            g_qr_cancelled = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void render_qr(const String& url, const String& status) {
     using qrcodegen::QrCode;
     QrCode qr = QrCode::encodeText(url.c_str(), QrCode::Ecc::LOW);
     canvas.fillSprite(TFT_WHITE);
-    drawUI("微信扫码登录", 20, 16);
+    drawUIBold("‹ 取消返回", 24, 18);
+    String ttl = "微信扫码登录";
+    drawUIBold(ttl, SCREEN_W - 24 - textWidthUI(ttl), 18);
+    canvas.drawFastHLine(24, 66, SCREEN_W - 48, COL_V2_BLACK);
 
-    int size = qr.getSize();                 // 模块数（边长）
+    int size = qr.getSize();
     int scale = 400 / size; if (scale < 2) scale = 2;
     int px = scale * size;
-    int ox = (SCREEN_W - px) / 2, oy = 180;  // 居中
-    // 白色静区 + 边框
+    int ox = (SCREEN_W - px) / 2, oy = 180;
     canvas.fillRect(ox - 16, oy - 16, px + 32, px + 32, TFT_WHITE);
     canvas.drawRect(ox - 16, oy - 16, px + 32, px + 32, TFT_BLACK);
     for (int y = 0; y < size; y++)
@@ -548,17 +597,22 @@ static void render_qr(const String& url, const String& status) {
             if (qr.getModule(x, y))
                 canvas.fillRect(ox + x * scale, oy + y * scale, scale, scale, TFT_BLACK);
 
-    drawUI(status, 20, oy + px + 40);
-    drawUI("登录后自动加载书架", 20, oy + px + 96);
+    drawUI(status, 24, oy + px + 40);
+    drawUI("登录后自动加载书架 · 点左上角可取消", 24, oy + px + 96);
     epd_flush(epd_mode_t::epd_quality);
 }
 
-// 扫码登录循环：失败/超时后等点按重试；2 分钟无操作放弃
+// 扫码登录循环：用户点「取消返回」立即退出；失败/超时后点顶部返回、点中下部重试
 static bool do_qr_login() {
     while (true) {
-        if (weread_login::run(render_qr, screen_msg)) return true;
-        Serial.println("[login] 未完成，等待点按重试");
-        if (!wait_tap(120000)) return false;
+        g_qr_cancelled = false;
+        if (g_touch_q) xQueueReset(g_touch_q);
+        if (weread_login::run(render_qr, screen_msg, 240000, qr_cancel_check)) return true;
+        if (g_qr_cancelled) return false;
+        Serial.println("[login] 未完成，点屏幕中下部重试 / 点顶部返回");
+        TouchPoint pt;
+        if (!g_touch_q || xQueueReceive(g_touch_q, &pt, pdMS_TO_TICKS(120000)) != pdTRUE) return false;
+        if (pt.y < 80) return false;
     }
 }
 
@@ -1377,12 +1431,12 @@ static bool handle_popup_menu_touch(int x, int y) {
             }
         } else if (row == 3) {
             g_popup_menu_open = false;
-            run_provisioning_portal(screen_msg, "");
+            open_wifi_portal("");
         }
     } else {
         if (row == 2) {
             g_popup_menu_open = false;
-            run_provisioning_portal(screen_msg, "");
+            open_wifi_portal("");
         } else if (row == 3) {
             g_popup_menu_open = false;
             shelf_relogin();
@@ -1401,14 +1455,16 @@ static void show_shelf(bool fast = false) {
     g_screen = SCR_SHELF;
     canvas.fillSprite(COL_V2_WHITE);
 
-    // 顶栏：大标题「书架」+ 书本数 + 一键「刷新」胶囊 + 状态图标
-    drawUIBold("书架", 28, 16);
-    String cnt_s = String(g_shelf.size()) + "本" + (g_offline_mode ? "·离线" : "");
-    drawUIGray(cnt_s, 108, 20, 140, 255, false);
-    canvas.drawRoundRect(222, 14, 76, 38, 19, COL_V2_BLACK);
-    drawUI("刷新", 222 + (76 - textWidthUI("刷新")) / 2, 18);
+    // 顶栏：大标题「书架」+ 书本数 + 显眼「刷新」「设置」双胶囊 + 状态图标
+    drawUIBold("书架", 24, 16);
+    String cnt_s = String(g_shelf.size()) + "本";
+    drawUIGray(cnt_s, 102, 20, 95, 255, false);
+    canvas.drawRoundRect(184, 14, 72, 38, 19, COL_V2_BLACK);
+    drawUI("刷新", 184 + (72 - textWidthUI("刷新")) / 2, 18);
+    canvas.drawRoundRect(264, 14, 72, 38, 19, COL_V2_BLACK);
+    drawUI("设置", 264 + (72 - textWidthUI("设置")) / 2, 18);
     draw_status_icons(16);
-    canvas.drawFastHLine(28, 70, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
+    canvas.drawFastHLine(24, 70, SCREEN_W - 48, COL_V2_LIGHT_GRAY);
 
     int row_h = (SCREEN_H - 166) / SHELF_PER_PAGE;
     int total_pages = max(1, ((int)g_shelf.size() + SHELF_PER_PAGE - 1) / SHELF_PER_PAGE);
@@ -3113,7 +3169,8 @@ static void render_settings() {
     g_screen = SCR_SETTINGS;
     canvas.fillSprite(COL_V2_WHITE);
 
-    drawUIBold("‹ 返回阅读", 24, 18);
+    const char* back_lbl = (g_settings_return_screen == SCR_SHELF) ? "‹ 返回书架" : "‹ 返回阅读";
+    drawUIBold(back_lbl, 24, 18);
     String title = "阅读与设备设置";
     drawUIBold(title, SCREEN_W - 28 - textWidthUI(title), 18);
     canvas.drawFastHLine(24, 62, SCREEN_W - 48, COL_V2_BLACK);
@@ -3178,6 +3235,22 @@ static void render_settings() {
     static const char* LOCK_OPTS[2] = { "书封面", "自选图" };
     draw_seg_pills_v2(256, y + 70, LOCK_OPTS, 2, g_v2.custom_lock_img ? 1 : 0, 118, 12);
 
+    // 底部 3 个显眼设备操作按钮：WiFi 配网 / 扫码登录 / 关机（再也不用盲猜隐藏图标！）
+    int ay = 834, ah = 54, aw = 154, agap = 15;
+    const char* act_labels[3] = { "WiFi 配网", "扫码登录", "关机" };
+    for (int i = 0; i < 3; i++) {
+        int ax = 24 + i * (aw + agap);
+        if (i == 2) {
+            canvas.fillRoundRect(ax, ay, aw, ah, 27, COL_V2_BLACK);
+            drawUIWhiteOnBlack(act_labels[i], ax + (aw - textWidthUI(act_labels[i])) / 2, ay + 12);
+        } else {
+            canvas.fillRoundRect(ax, ay, aw, ah, 27, COL_V2_WHITE);
+            canvas.drawRoundRect(ax, ay, aw, ah, 27, COL_V2_BLACK);
+            canvas.drawRoundRect(ax + 1, ay + 1, aw - 2, ah - 2, 26, COL_V2_BLACK);
+            drawUI(act_labels[i], ax + (aw - textWidthUI(act_labels[i])) / 2, ay + 12);
+        }
+    }
+
     // 底部提示（纯黑清晰）
     String tip = "字体与统一字号请在菜单「版式」中调整";
     drawUI(tip, (SCREEN_W - textWidthUI(tip)) / 2, SCREEN_H - 42);
@@ -3188,11 +3261,29 @@ static void render_settings() {
 
 static void handle_settings_touch(int x, int y) {
     if (y < 70) {
-        g_screen = SCR_READING;
-        g_reader_menu_open = false;
-        invalidate_prerender();
-        render_page(epd_mode_t::epd_quality, true);
+        if (g_settings_return_screen == SCR_SHELF || g_pages.empty()) {
+            show_shelf();
+        } else {
+            g_screen = SCR_READING;
+            g_reader_menu_open = false;
+            invalidate_prerender();
+            render_page(epd_mode_t::epd_quality, true);
+        }
         return;
+    }
+    // 底部 3 个设备操作按钮 (y = 824..904): WiFi 配网 / 扫码登录 / 关机
+    if (y >= 824 && y <= 904) {
+        if (x < 188) {
+            open_wifi_portal("");
+            render_settings();
+            return;
+        } else if (x < 358) {
+            shelf_relogin();
+            return;
+        } else {
+            do_power_off();
+            return;
+        }
     }
     bool changed = false;
     bool need_repaginate = false;
@@ -3301,7 +3392,7 @@ static bool g_layout_dirty = false; // 有未保存的改动
 #define FONT_PAGE_KEY "/weread/cache/fontpage.key"
 
 static String fontpage_key() {
-    String k = "v5|" + g_read_font_path + "|" + String(g_v2.font_size_px) + "|" + String(g_line_spacing) + "|" + String(g_para_gap_mode) + "|" + String(g_para_indent) + "|";
+    String k = "v6|" + g_read_font_path + "|" + String(g_v2.font_size_px) + "|" + String(g_line_spacing) + "|" + String(g_para_gap_mode) + "|" + String(g_para_indent) + "|";
     for (auto& f : g_fonts) { k += f; k += ';'; }
     return k;
 }
@@ -3349,8 +3440,10 @@ static void render_fonts() {
     epd_flush(epd_mode_t::epd_fast);
 
     canvas.fillSprite(COL_V2_WHITE);
-    drawUIBold("版式与字体", 24, 18);
-    drawUIBold("×", SCREEN_W - 44, 16);
+    drawUIBold("‹ 返回", 24, 18);
+    drawUIBold("版式与字体", (SCREEN_W - textWidthUI("版式与字体")) / 2, 18);
+    canvas.fillRoundRect(SCREEN_W - 104, 12, 80, 42, 21, COL_V2_BLACK);
+    drawUIWhiteOnBlack("完成", SCREEN_W - 104 + (80 - textWidthUI("完成")) / 2, 17);
     canvas.drawFastHLine(24, 68, SCREEN_W - 48, COL_V2_BLACK);
 
     // ---- 统一字号行（与字体彻底解耦，5 档像素字号统一调节） ----
@@ -3521,8 +3614,8 @@ static void handle_toc_touch(int x, int y) {
         render_toc(); // 重绘（关菜单或执行菜单项后）
         return;
     }
-    // 顶栏「刷新」胶囊 (x=214..306, y<64)：短连 WiFi 从手机微信读书拉取最新书架与新导入的 TXT
-    if (y < 64 && x >= 214 && x <= 306) {
+    // 顶栏「刷新」胶囊 (x=180..258, y<64)：短连 WiFi 从手机微信读书拉取最新书架与新导入的 TXT
+    if (y < 64 && x >= 180 && x <= 258) {
         Serial.println("[书架] 用户点击刷新书架");
         screen_msg("正在同步书架...", "拉取手机新导入的书籍");
         bool opened_wifi = false;
@@ -3551,6 +3644,12 @@ static void handle_toc_touch(int x, int y) {
             delay(1000);
         }
         show_shelf();
+        return;
+    }
+    // 顶栏「设置」胶囊 (x=260..344, y<64)：直接进设备与阅读设置（含 WiFi 配网/扫码登录/关机）
+    if (y < 64 && x >= 260 && x <= 344) {
+        g_settings_return_screen = SCR_SHELF;
+        render_settings();
         return;
     }
     // 右上角状态栏图标区域（y<50, x>SCREEN_W-120）：弹出菜单
@@ -3583,8 +3682,8 @@ static void handle_shelf_touch(int x, int y) {
         show_shelf(true); // 重绘（关菜单或执行菜单项后）
         return;
     }
-    // 顶栏「刷新」胶囊 (x=214..306, y<64)：短连 WiFi 从手机微信读书拉取最新书架与新导入的 TXT
-    if (y < 64 && x >= 214 && x <= 306) {
+    // 顶栏「刷新」胶囊 (x=180..258, y<64)：短连 WiFi 从手机微信读书拉取最新书架与新导入的 TXT
+    if (y < 64 && x >= 180 && x <= 258) {
         Serial.println("[书架] 用户点击刷新书架");
         screen_msg("正在同步书架...", "拉取手机新导入的书籍");
         bool opened_wifi = false;
@@ -3613,6 +3712,12 @@ static void handle_shelf_touch(int x, int y) {
             delay(1000);
         }
         show_shelf();
+        return;
+    }
+    // 顶栏「设置」胶囊 (x=260..344, y<64)：直接进设备与阅读设置（含 WiFi 配网/扫码登录/关机）
+    if (y < 64 && x >= 260 && x <= 344) {
+        g_settings_return_screen = SCR_SHELF;
+        render_settings();
         return;
     }
     // 右上角状态栏图标区域（y<50, x>SCREEN_W-120）：弹出菜单
@@ -3742,7 +3847,7 @@ static void handle_reading_touch(const TouchPoint& pt) {
                 render_page(epd_mode_t::epd_fast, true);
                 return;
             }
-            if (col == 3) { g_reader_menu_open = false; render_settings(); return; }
+            if (col == 3) { g_reader_menu_open = false; g_settings_return_screen = SCR_READING; render_settings(); return; }
             return;
         }
         // 点击中间正文空白区：收起菜单
@@ -3780,8 +3885,8 @@ static void handle_reading_touch(const TouchPoint& pt) {
 }
 
 static void handle_font_touch(int x, int y) {
-    // 右上角 × 关闭按钮（优先级最高，避免被弹出菜单区域覆盖）
-    if (y < 60 && x > SCREEN_W - 60) {
+    // 顶部左侧「‹ 返回」或右侧「完成」按钮（大热区，好点不误触）
+    if (y < 68 && (x < 130 || x > SCREEN_W - 120)) {
         if (g_layout_dirty) {
             layout_apply(); // 有改动才重排
             g_layout_dirty = false;
