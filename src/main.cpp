@@ -3049,17 +3049,25 @@ static bool render_page_into(M5Canvas& dst, int page_idx, bool allow_net_img, bo
         }
     }
 
-    // 极简底栏：左下角页码进度 + 右下角硬件 RTC 时间 + 2px 全宽进度条（零干扰按钮）
-    int book_pct = g_chapters.empty() ? 0 : (int)((long)(g_ch_idx + 1) * 100 / g_chapters.size());
-    String pg = String(page_idx + 1) + " / " + String(g_pages.size()) + "  ·  " + String(book_pct) + "%";
-    drawTextToCanvas(dst, g_ui_font, pg, 28, SCREEN_H - 56, 1, sub_fg_g, bg_g, false);
+    // v2.24 极简底栏：左下角整书阅读进度(%) + 右下角硬件 RTC 时间 + 整书全宽进度条（不再显示本章节页码）
+    float book_ratio = 0.0f;
+    if (!g_chapters.empty()) {
+        float ch_frac = g_pages.empty() ? 1.0f : (float)(page_idx + 1) / (float)g_pages.size();
+        book_ratio = ((float)g_ch_idx + ch_frac) / (float)g_chapters.size();
+        if (book_ratio < 0.0f) book_ratio = 0.0f;
+        if (book_ratio > 1.0f) book_ratio = 1.0f;
+    }
+    char pct_buf[24];
+    snprintf(pct_buf, sizeof(pct_buf), "%.1f%%", book_ratio * 100.0f);
+    drawTextToCanvas(dst, g_ui_font, String(pct_buf), 28, SCREEN_H - 56, 1, sub_fg_g, bg_g, false);
 
     String clk = v2_get_clock_hhmm();
     drawTextToCanvas(dst, g_ui_font, clk, SCREEN_W - 28 - textWidthUI(clk), SCREEN_H - 56, 1, sub_fg_g, bg_g, false);
 
     int bar_w = SCREEN_W - 56;
     dst.fillRect(28, SCREEN_H - 18, bar_w, 3, track_bg);
-    int fw = g_pages.size() > 0 ? max(4, (int)((long)bar_w * (page_idx + 1) / g_pages.size())) : 0;
+    int fw = (book_ratio > 0.0f) ? max(4, (int)(bar_w * book_ratio + 0.5f)) : 0;
+    if (fw > bar_w) fw = bar_w;
     dst.fillRect(28, SCREEN_H - 18, fw, 3, track_fg);
     return true;
 }
