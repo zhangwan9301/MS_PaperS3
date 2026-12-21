@@ -861,7 +861,7 @@ static bool g_popup_menu_open = false;
 static void show_shelf(bool fast = false);
 
 static void book_save_count_file(const String& bookId, int cnt, int total = 0);
-static void apply_bg_shelf_if_ready() {
+static void apply_bg_shelf_if_ready(bool redraw = true) {
     if (g_pending_shelf_ready && g_stat_mtx) {
         std::vector<BookEntry> fresh;
         if (xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -876,18 +876,18 @@ static void apply_bg_shelf_if_ready() {
             sort_shelf_recent();
             shelf_cache_save();
             Serial.printf("[后台书架] 主线程已安全合入 %d 本书\n", (int)g_shelf.size());
-            if (g_screen == SCR_SHELF && !g_popup_menu_open) {
+            if (redraw && g_screen == SCR_SHELF && !g_popup_menu_open) {
                 g_shelf_stat_updated = false;
                 show_shelf(true);
                 return;
             }
         }
     }
-    if (g_shelf_stat_updated) {
+    if (redraw && g_shelf_stat_updated) {
         static unsigned long last_sr = 0;
         if (g_screen != SCR_SHELF) {
             g_shelf_stat_updated = false;
-        } else if (!g_popup_menu_open && millis() - last_sr > 3000) {
+        } else if (!g_popup_menu_open && (last_sr == 0 || millis() - last_sr > 2000)) {
             g_shelf_stat_updated = false;
             last_sr = millis();
             show_shelf(true);
@@ -958,8 +958,13 @@ static bool net_actor_drain_hi(WifiLease& lease) {
             if (lease.acquire(4500)) {
                 std::vector<BookEntry> fresh;
                 net_lock();
-                if (WR.hasValidCookie()) WR.tryRenew();
+                // v3.2: 正常刷新直接拉书架（省掉 3 秒多余 tryRenew TLS 握手），仅遇到 -2012 过期才续期重试！
                 ok = weread_api::getBookshelf(fresh, err) && !fresh.empty();
+                if (!ok && err.indexOf("-2012") >= 0 && WR.hasValidCookie() && WR.tryRenew()) {
+                    err = "";
+                    fresh.clear();
+                    ok = weread_api::getBookshelf(fresh, err) && !fresh.empty();
+                }
                 net_unlock();
                 if (ok) {
                     if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(500)) == pdTRUE) {
@@ -1129,10 +1134,9 @@ static void net_actor_worker(void*) {
                 }
                 if (need_sc) {
                     book_get_cache_stat(ids[i], false, true);
-                    any_newly_scanned = true;
+                    g_shelf_stat_updated = true; // v3.2: 每扫完一本立刻触发书架显示，不等后面所有书
                 }
             }
-            if (any_newly_scanned) g_shelf_stat_updated = true;
         }
         // v3.0 低电量保护：只读 Core 1 采样的原子缓存变量，绝不跨核碰 I2C 总线！
         int batt = g_cached_batt;
@@ -1326,11 +1330,19 @@ static void net_actor_worker(void*) {
                     blocks_cache_save(bp.bookId, chs[ci].chapterUid, blocks);
                     cached_files.insert(fname);
                     done_cnt++;
-                    if (done_cnt % 10 == 0 || done_cnt == total) {
-                        book_save_count_file(bp.bookId, done_cnt, total);
+                    int cur_cached = (int)cached_files.size();
+                    if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+                        BookCacheStat& st = g_cache_stats[bp.bookId];
+                        st.cached = cur_cached;
+                        st.total = total;
+                        st.full_scanned = true;
+                        xSemaphoreGive(g_stat_mtx);
+                    }
+                    if (done_cnt % 5 == 0 || cur_cached >= total) {
+                        book_save_count_file(bp.bookId, cur_cached, total);
                         g_shelf_stat_updated = true;
                         Serial.printf("[全书架同步] 《%s》后台缓存进度 %d/%d\n",
-                                      bp.title.c_str(), done_cnt, total);
+                                      bp.title.c_str(), cur_cached, total);
                     }
                 } else {
                     Serial.printf("[全书架同步] 《%s》第%d章失败: %s，30 秒后重试\n",
@@ -1388,11 +1400,19 @@ static void maybe_upload_progress(bool force) {
     strlcpy(cmd.bookId, b.bookId.c_str(), sizeof(cmd.bookId));
     strlcpy(cmd.uid, ch.chapterUid.c_str(), sizeof(cmd.uid));
     cmd.cidx = ch.chapterIdx;
-    cmd.pct = (int)((long)(g_page + 1) * 100 / g_pages.size());
+    // v3.2: 修复原先误用本章节页码百分比(如29/35=83%)覆盖整书进度并上传云端的 Bug，统一改为整书进度！
+    cmd.pct = g_chapters.empty() ? 0 : (int)((long)(g_ch_idx + 1) * 100 / (long)g_chapters.size());
     xQueueSend(g_net_hi_q, &cmd, 0);
     // 本地书架进度同步更新（显示用）
     b.progress = cmd.pct; b.progressChapterUid = ch.chapterUid;
     b.readUpdateTime = (uint32_t)time(nullptr);
+    for (size_t i = 0; i < g_shelf.size(); i++) {
+        if (g_shelf[i].bookId == b.bookId) {
+            g_shelf[i].progress = b.progress;
+            g_shelf[i].progressChapterUid = b.progressChapterUid;
+            break;
+        }
+    }
 }
 
 // ---------- 缓存目录（按书分目录：/weread/cache/<bookId>/，互不错串，可整本清除） ----------
@@ -4068,7 +4088,7 @@ static void handle_toc_touch(int x, int y) {
             xQueueSend(g_net_hi_q, &cmd, pdMS_TO_TICKS(100));
             if (xSemaphoreTake(g_shelf_refresh_sem, pdMS_TO_TICKS(15000)) == pdTRUE) {
                 if (g_shelf_refresh_ok) {
-                    apply_bg_shelf_if_ready();
+                    apply_bg_shelf_if_ready(false); // v3.2: 只合入数据不重复刷屏，下面统一快刷一次！
                 } else {
                     screen_msg("书架刷新失败", g_shelf_refresh_err, "已保留本地书架");
                     delay(1200);
@@ -4078,7 +4098,7 @@ static void handle_toc_touch(int x, int y) {
                 delay(1000);
             }
         }
-        show_shelf();
+        show_shelf(true);
         return;
     }
     // 顶栏「设置」胶囊 (x=260..344, y<64)：直接进设备与阅读设置（含 WiFi 配网/扫码登录/关机）
@@ -4128,7 +4148,7 @@ static void handle_shelf_touch(int x, int y) {
             xQueueSend(g_net_hi_q, &cmd, pdMS_TO_TICKS(100));
             if (xSemaphoreTake(g_shelf_refresh_sem, pdMS_TO_TICKS(15000)) == pdTRUE) {
                 if (g_shelf_refresh_ok) {
-                    apply_bg_shelf_if_ready();
+                    apply_bg_shelf_if_ready(false); // v3.2: 只合入数据不重复刷屏，下面统一快刷一次！
                 } else {
                     screen_msg("书架刷新失败", g_shelf_refresh_err, "已保留本地书架");
                     delay(1200);
@@ -4138,7 +4158,7 @@ static void handle_shelf_touch(int x, int y) {
                 delay(1000);
             }
         }
-        show_shelf();
+        show_shelf(true);
         return;
     }
     // 顶栏「设置」胶囊 (x=260..344, y<64)：直接进设备与阅读设置（含 WiFi 配网/扫码登录/关机）
