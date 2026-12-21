@@ -794,6 +794,7 @@ static void prefetch5_worker(void*) {
     uint32_t last_seq = 0;
     bool need_retry = false;
     unsigned long next_retry_ms = 0;
+    int wifi_fail_streak = 0; // v2.22: 户外无网退避计数（连续 3 次连不上 Wi-Fi 自动拉长至 10 分钟省电）
 
     for (;;) {
         if (g_pf5_paused || g_screen != SCR_READING) {
@@ -886,11 +887,16 @@ static void prefetch5_worker(void*) {
                 }
                 any_missing_at_all = true;
                 if (!lease.acquire(3500)) {
-                    Serial.println("[全书架同步] 暂无法联网，30 秒后后台重试");
+                    wifi_fail_streak++;
+                    unsigned long wait_ms = (wifi_fail_streak >= 3) ? (10UL * 60 * 1000) : 30000UL;
+                    Serial.printf("[全书架同步] 暂无法联网(连续第%d次)，%lu 秒后后台重试\n",
+                                  wifi_fail_streak, wait_ms / 1000UL);
                     any_fail = true;
                     book_failed = true;
+                    next_retry_ms = millis() + wait_ms;
                     break;
                 }
+                wifi_fail_streak = 0; // 连网成功立即清零退避计数
                 std::vector<ContentBlock> blocks;
                 String err;
                 net_lock();
@@ -932,9 +938,10 @@ static void prefetch5_worker(void*) {
 
         if (any_fail) {
             need_retry = true;
-            next_retry_ms = millis() + 30000UL;
+            if (wifi_fail_streak < 3) next_retry_ms = millis() + 30000UL;
         } else {
             need_retry = false;
+            wifi_fail_streak = 0;
             if (any_missing_at_all) {
                 Serial.println("[全书架同步] 书架所有书籍已全部缓存完毕，自动关 Wi-Fi 省电！");
             }
