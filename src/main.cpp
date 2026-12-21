@@ -789,20 +789,25 @@ static bool book_download_done(const String& bookId, int total);
 static void book_download_done_mark(const String& bookId, int total);
 static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out, String& format);
 static void toc_cache_save(const String& bookId, const std::vector<ChapterEntry>& chs, const String& format);
+struct BookCacheStat { int cached = 0; int total = 0; bool done = false; bool bgdl = false; bool scanned = false; };
+static BookCacheStat book_get_cache_stat(const String& bookId, bool force_rescan = false);
+static void book_bgdl_enable(const String& bookId);
+static void shelf_cache_save();
 
 static void prefetch5_worker(void*) {
     uint32_t last_seq = 0;
     bool need_retry = false;
     unsigned long next_retry_ms = 0;
     int wifi_fail_streak = 0; // v2.22: 户外无网退避计数（连续 3 次连不上 Wi-Fi 自动拉长至 10 分钟省电）
+    bool boot_shelf_synced = false; // v2.23: 上电后台静默刷一次书架（只拉书单，不自动下全新未确认的书）
 
     for (;;) {
-        if (g_pf5_paused || g_screen != SCR_READING) {
+        if (g_pf5_paused || (g_screen != SCR_READING && g_screen != SCR_SHELF)) {
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
         uint32_t cur_seq = g_pf5_seq;
-        bool due = (cur_seq != last_seq) || (need_retry && (long)(millis() - next_retry_ms) >= 0);
+        bool due = (!boot_shelf_synced) || (cur_seq != last_seq) || (need_retry && (long)(millis() - next_retry_ms) >= 0);
         if (!due) {
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
@@ -817,10 +822,44 @@ static void prefetch5_worker(void*) {
         }
 
         last_seq = cur_seq;
+        WifiLease lease;
+
+        // v2.23 第 0 步：上电后后台静默刷新一次书架清单（仅同步“有哪些书”，不自动下载全新书）
+        if (!boot_shelf_synced && WR.hasValidCookie()) {
+            if (lease.acquire(3500)) {
+                wifi_fail_streak = 0;
+                String serr;
+                std::vector<BookEntry> fresh;
+                net_lock();
+                bool sok = weread_api::getBookshelf(fresh, serr) && !fresh.empty();
+                if (sok) {
+                    g_shelf = fresh;
+                    sort_shelf_recent();
+                    shelf_cache_save();
+                }
+                net_unlock();
+                if (sok) {
+                    boot_shelf_synced = true;
+                    Serial.printf("[后台书架] 上电静默刷新成功，共 %d 本书\n", (int)g_shelf.size());
+                } else {
+                    Serial.println("[后台书架] 上电刷新失败: " + serr);
+                }
+            } else {
+                wifi_fail_streak++;
+                unsigned long wait_ms = (wifi_fail_streak >= 3) ? (10UL * 60 * 1000) : 30000UL;
+                need_retry = true;
+                next_retry_ms = millis() + wait_ms;
+                continue;
+            }
+        }
+
         String active_bid(g_pf5_book);
         int base_ch = g_pf5_ch_idx;
 
-        // 1. 收集待缓存书单：当前书排第一，书架其余书排后面
+        // 1. 收集待缓存书单：
+        //    - 当前正在看的书：直接自动后台续传
+        //    - 书架其他书：仅对「已有下载进度(cached>0)」或「用户点击确认后台下载(bgdl)」的书自动续传；
+        //      全新 0 缓存的书绝不擅自下载，等用户在书架/详情页点击「+后台下载」确认！
         struct BookPlan { String bookId; String title; int start_ch; bool is_active; };
         std::vector<BookPlan> plans;
         net_lock();
@@ -830,7 +869,10 @@ static void prefetch5_worker(void*) {
         for (size_t i = 0; i < g_shelf.size(); i++) {
             String sbid(g_shelf[i].bookId.c_str());
             if (!sbid.length() || sbid == active_bid) continue;
-            plans.push_back(BookPlan{ sbid, String(g_shelf[i].title.c_str()), 0, false });
+            BookCacheStat st = book_get_cache_stat(sbid);
+            if (!st.done && (st.cached > 0 || st.bgdl)) {
+                plans.push_back(BookPlan{ sbid, String(g_shelf[i].title.c_str()), 0, false });
+            }
         }
         net_unlock();
 
@@ -838,10 +880,9 @@ static void prefetch5_worker(void*) {
 
         bool any_missing_at_all = false;
         bool any_fail = false;
-        WifiLease lease;
 
         for (size_t pi = 0; pi < plans.size(); pi++) {
-            if (g_pf5_paused || g_pf5_seq != cur_seq || g_screen != SCR_READING) break;
+            if (g_pf5_paused || g_pf5_seq != cur_seq || (g_screen != SCR_READING && g_screen != SCR_SHELF)) break;
             const BookPlan& bp = plans[pi];
 
             // 获取本书目录（全部用局部 vector，绝不污染主线程的 g_chapters！）
@@ -876,7 +917,7 @@ static void prefetch5_worker(void*) {
             bool book_failed = false;
 
             for (int step = 0; step < total; step++) {
-                if (g_pf5_paused || g_pf5_seq != cur_seq || g_screen != SCR_READING) {
+                if (g_pf5_paused || g_pf5_seq != cur_seq || (g_screen != SCR_READING && g_screen != SCR_SHELF)) {
                     book_failed = true;
                     break;
                 }
@@ -916,9 +957,7 @@ static void prefetch5_worker(void*) {
                     book_failed = true;
                     break;
                 }
-                // 每下 1 章主动让出 80ms，确保 Core 1 阅读与触摸丝滑 0 卡顿
                 vTaskDelay(pdMS_TO_TICKS(80));
-                // 实时低电量检查
                 int bnow = M5.Power.getBatteryLevel();
                 bool chg = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
                 if (!chg && bnow >= 0 && bnow < 20) {
@@ -943,10 +982,9 @@ static void prefetch5_worker(void*) {
             need_retry = false;
             wifi_fail_streak = 0;
             if (any_missing_at_all) {
-                Serial.println("[全书架同步] 书架所有书籍已全部缓存完毕，自动关 Wi-Fi 省电！");
+                Serial.println("[全书架同步] 已加入队列的书籍全部缓存完毕，自动关 Wi-Fi 省电！");
             }
         }
-        // lease 析构自动归还 Wi-Fi 引用计数（无其他线程用网即立刻断射频省电）
     }
 }
 
@@ -1218,6 +1256,53 @@ static void shelf_load_offline() {
     Serial.printf("[离线] 扫描到 %d 本已下载的书\n", g_shelf.size());
 }
 
+static std::map<String, BookCacheStat> g_cache_stats;
+
+static void book_bgdl_enable(const String& bookId) {
+    if (!storage_sd_ok() || !bookId.length()) return;
+    File f = SD.open(book_cache_dir(bookId) + "/bgdl.flag", "w");
+    if (f) { f.println("1"); f.close(); }
+    g_cache_stats[bookId].bgdl = true;
+    g_pf5_seq++; // 立刻唤醒 Core 0 后台线程开始下载本书
+}
+
+static BookCacheStat book_get_cache_stat(const String& bookId, bool force_rescan) {
+    if (!storage_sd_ok() || !bookId.length()) return BookCacheStat{};
+    auto it = g_cache_stats.find(bookId);
+    if (!force_rescan && it != g_cache_stats.end() && it->second.scanned) {
+        return it->second;
+    }
+    BookCacheStat st;
+    st.scanned = true;
+    String dir_path = String(SD_CACHE_DIR) + "/" + bookId;
+    if (SD.exists(dir_path.c_str())) {
+        st.bgdl = SD.exists((dir_path + "/bgdl.flag").c_str());
+        File df = SD.open((dir_path + "/done.flag").c_str(), "r");
+        if (df) {
+            int n = df.readStringUntil('\n').toInt();
+            df.close();
+            if (n > 0) { st.done = true; st.total = n; st.cached = n; }
+        }
+        if (!st.done) {
+            // 扫描目录统计已缓存的 ch_*.blk 数量
+            File d = SD.open(dir_path.c_str());
+            if (d) {
+                File e;
+                while ((e = d.openNextFile())) {
+                    if (!e.isDirectory()) {
+                        String fn = e.name();
+                        if (fn.endsWith(".blk")) st.cached++;
+                    }
+                    e.close();
+                }
+                d.close();
+            }
+        }
+    }
+    g_cache_stats[bookId] = st;
+    return st;
+}
+
 static bool book_download_done(const String& bookId, int total) {
     if (!storage_sd_ok() || total <= 0) return false;
     File f = SD.open(book_cache_dir(bookId) + "/done.flag", "r");
@@ -1230,12 +1315,15 @@ static void book_download_done_mark(const String& bookId, int total) {
     if (!storage_sd_ok()) return;
     File f = SD.open(book_cache_dir(bookId) + "/done.flag", "w");
     if (f) { f.println(total); f.close(); }
+    BookCacheStat& st = g_cache_stats[bookId];
+    st.done = true; st.total = total; st.cached = total; st.scanned = true;
 }
 
 static void blocks_cache_save(const String& bookId, const String& chapterUid, const std::vector<ContentBlock>& blocks) {
     if (!storage_sd_ok() || blocks.empty()) return;
     SD.mkdir(SD_WEREAD_DIR);
     SD.mkdir(SD_CACHE_DIR);
+    bool existed = SD.exists(blocks_cache_path(bookId, chapterUid));
     File f = SD.open(blocks_cache_path(bookId, chapterUid), "w");
     if (!f) return;
     f.println("B7");
@@ -1244,6 +1332,10 @@ static void blocks_cache_save(const String& bookId, const String& chapterUid, co
         else { f.printf("T %d %d\n", (int)b.style, b.text.length()); f.print(b.text); f.println(); }
     }
     f.close();
+    if (!existed) {
+        auto it = g_cache_stats.find(bookId);
+        if (it != g_cache_stats.end() && it->second.scanned) it->second.cached++;
+    }
 }
 
 // ---------- 图片解析统一入口 ----------
@@ -1491,9 +1583,26 @@ static void show_shelf(bool fast = false) {
             canvas.drawRoundRect(28, y + 6, cw, ch, 6, COL_V2_LIGHT_GRAY);
         }
         int tx0 = 136;
-        drawUIBold(truncate_px(b.title, SCREEN_W - tx0 - 28), tx0, y + 10);
+        drawUIBold(truncate_px(b.title, SCREEN_W - tx0 - 28), tx0, y + 8);
+        // v2.23: 显示每本书的缓存状态；全新未下载的书提供显眼「+后台下载」确认胶囊按钮！
+        BookCacheStat cst = book_get_cache_stat(b.bookId);
         if (b.author.length()) {
-            drawUIGray(truncate_px(b.author, SCREEN_W - tx0 - 28), tx0, y + 52, 95, 255, false);
+            drawUIGray(truncate_px(b.author, SCREEN_W - tx0 - 160), tx0, y + 48, 95, 255, false);
+        }
+        if (cst.done) {
+            String ds = "已缓存";
+            drawUIGray(ds, SCREEN_W - 28 - textWidthUI(ds), y + 48, 68, 255, false);
+        } else if (cst.cached > 0) {
+            String ds = "已下" + String(cst.cached) + "章";
+            drawUIGray(ds, SCREEN_W - 28 - textWidthUI(ds), y + 48, 68, 255, false);
+        } else if (cst.bgdl) {
+            String ds = "后台下载中";
+            drawUIGray(ds, SCREEN_W - 28 - textWidthUI(ds), y + 48, 68, 255, false);
+        } else {
+            // 新书未下载：画「+后台下载」确认按键
+            int bx = SCREEN_W - 156, by = y + 44, bw = 128, bh = 36;
+            canvas.drawRoundRect(bx, by, bw, bh, 18, COL_V2_BLACK);
+            drawUI("+后台下载", bx + (bw - textWidthUI("+后台下载")) / 2, by + 3);
         }
         // 精细 2px 进度条 + 百分比
         int prog = constrain(b.progress, 0, 100);
@@ -1695,15 +1804,18 @@ static void render_book_detail() {
     String pg_s = "已读 " + String(prog) + "% · " + String(g_chapters.size()) + " 章";
     drawUIGray(pg_s, x0, bar_y + 14, 95);
 
-    // 主次胶囊按钮：实心黑底白字「继续阅读」+ 白底黑框「下载整本/已缓存」
-    bool dl_done = book_download_done(b.bookId, g_chapters.size());
+    // 主次胶囊按钮：实心黑底白字「继续阅读」+ 白底黑框「后台下载 / 后台下载中 / 已缓存」
+    BookCacheStat dst = book_get_cache_stat(b.bookId);
+    bool dl_done = dst.done || book_download_done(b.bookId, g_chapters.size());
     canvas.fillRoundRect(28, 356, 260, 64, 32, COL_V2_BLACK);
     drawUIWhiteOnBlack("继续阅读", 28 + (260 - textWidthUI("继续阅读")) / 2, 372, true);
 
     canvas.fillRoundRect(306, 356, 206, 64, 32, COL_V2_WHITE);
     canvas.drawRoundRect(306, 356, 206, 64, 32, COL_V2_BLACK);
     canvas.drawRoundRect(307, 357, 204, 62, 31, COL_V2_BLACK);
-    const char* dl_label = dl_done ? "已缓存" : "下载整本";
+    String dl_label = dl_done ? "已缓存完毕"
+                    : (dst.cached > 0) ? ("已下" + String(dst.cached) + "章")
+                    : dst.bgdl ? "后台下载中" : "后台下载";
     drawUI(dl_label, 306 + (206 - textWidthUI(dl_label)) / 2, 372);
 
     // 功能选项圆角卡：查看目录 + 正文插图显示开关
@@ -3740,10 +3852,19 @@ static void handle_shelf_touch(int x, int y) {
         Serial.printf("[触摸] 书架翻页 → %d\n", g_shelf_page + 1);
         return;
     }
-    // 行 → 书籍详情
-    int row = (y - 60) / shelf_row_h();
+    // 行 → 检查是否点了新书的「+后台下载」按钮，否则进书籍详情
+    int row_h = (SCREEN_H - 166) / SHELF_PER_PAGE;
+    int row = (y - 86) / row_h;
     int idx = g_shelf_page * SHELF_PER_PAGE + row;
-    if (row < SHELF_PER_PAGE && idx < (int)g_shelf.size()) {
+    if (y >= 86 && row >= 0 && row < SHELF_PER_PAGE && idx < (int)g_shelf.size()) {
+        int ry = 86 + row * row_h;
+        BookCacheStat cst = book_get_cache_stat(g_shelf[idx].bookId);
+        if (!cst.done && cst.cached == 0 && !cst.bgdl && x >= SCREEN_W - 168 && y >= ry + 34 && y <= ry + 90) {
+            Serial.printf("[书架] 用户确认后台下载新书: 《%s》\n", g_shelf[idx].title.c_str());
+            book_bgdl_enable(g_shelf[idx].bookId);
+            show_shelf(true);
+            return;
+        }
         Serial.printf("[触摸] 详情 %d. %s\n", idx + 1, g_shelf[idx].title.c_str());
         open_book_detail(idx);
     }
@@ -3763,12 +3884,14 @@ static void handle_book_touch(int x, int y) {
     if (y >= 346 && y <= 430) {
         if (x >= 20 && x <= 296)  { Serial.println("[触摸] 继续阅读"); continue_reading(); return; }
         if (x >= 300 && x <= 520) {
-            if (book_download_done(g_cur_book.bookId, g_chapters.size())) {
-                Serial.println("[触摸] 已缓存，忽略重复下载");
+            BookCacheStat dst = book_get_cache_stat(g_cur_book.bookId);
+            if (dst.done || book_download_done(g_cur_book.bookId, g_chapters.size())) {
+                Serial.println("[触摸] 已缓存完毕，忽略重复下载");
                 return;
             }
-            Serial.println("[触摸] 下载整本");
-            download_all();
+            Serial.println("[触摸] 用户确认加入 Core 0 后台下载队列（不阻塞阅读）");
+            book_bgdl_enable(g_cur_book.bookId);
+            render_book_detail();
             return;
         }
     }
