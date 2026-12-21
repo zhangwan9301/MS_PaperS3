@@ -1012,6 +1012,8 @@ struct NetHiCmd {
     char uid[32];
     int cidx;
     int pct;
+    int offset;        // v3.12: 精准段内字符偏移（个人导入 TXT 双向精准定位必备！）
+    char summary[160]; // v3.12: 当前页首句摘要（供微信读书精准匹配到页）
 };
 static QueueHandle_t g_net_hi_q = nullptr;
 static SemaphoreHandle_t g_shelf_refresh_sem = nullptr;
@@ -1093,13 +1095,13 @@ static bool net_actor_drain_hi(WifiLease& lease) {
             if (g_shelf_refresh_sem) xSemaphoreGive(g_shelf_refresh_sem);
         } else if (cmd.type == NET_HI_PUSH_PROGRESS) {
             static unsigned long last_up = 0;
-            if (millis() - last_up < 10000) continue;
+            if (millis() - last_up < 5000) continue;
             last_up = millis();
             if (lease.acquire(3500)) {
                 net_lock();
                 String err;
-                if (weread_api::uploadProgress(cmd.bookId, cmd.uid, cmd.cidx, cmd.pct, err))
-                    Serial.printf("[NetActor] 异步进度已上传 %d%%\n", cmd.pct);
+                if (weread_api::uploadProgress(cmd.bookId, cmd.uid, cmd.cidx, cmd.pct, err, cmd.offset, String(cmd.summary)))
+                    Serial.printf("[NetActor] 精准进度已上传 ch=%d off=%d (%d%%)\n", cmd.cidx, cmd.offset, cmd.pct);
                 else
                     Serial.println("[NetActor] 进度上传失败: " + err);
                 net_unlock();
@@ -1496,7 +1498,10 @@ static void net_actor_worker(void*) {
 
 // v3.0: net_worker 已合并入唯一 Core 0 网络大管家 net_actor_worker
 
-// 上传当前进度（非阻塞：直接推入 NetActor 高优指令队列；force 跳过节流粗筛）
+static int calc_current_chapter_offset();
+static String get_current_page_summary();
+
+// 上传当前进度（非阻塞：直接推入 NetActor 高优指令队列，携带精准 offset + summary；force 跳过节流粗筛）
 static void maybe_upload_progress(bool force) {
     if (!g_cur_book.bookId.length() || g_ch_idx >= (int)g_chapters.size() || g_pages.empty()) return;
     if (!force) {
@@ -1514,6 +1519,9 @@ static void maybe_upload_progress(bool force) {
     cmd.cidx = ch.chapterIdx;
     // v3.2: 修复原先误用本章节页码百分比(如29/35=83%)覆盖整书进度并上传云端的 Bug，统一改为整书进度！
     cmd.pct = g_chapters.empty() ? 0 : (int)((long)(g_ch_idx + 1) * 100 / (long)g_chapters.size());
+    cmd.offset = calc_current_chapter_offset();
+    String sm = get_current_page_summary();
+    strlcpy(cmd.summary, sm.c_str(), sizeof(cmd.summary));
     xQueueSend(g_net_hi_q, &cmd, 0);
     // 本地书架进度同步更新（显示用）
     b.progress = cmd.pct; b.progressChapterUid = ch.chapterUid;
@@ -2788,11 +2796,13 @@ static void draw_sync_bottom_bar(int pct) {
     while (M5.Display.displayBusy()) delay(1);
     if (pct <= 0) {
         M5.Display.fillRect(bx - 2, by - 2, bw + 4, bh + 4, bg);
-        // 恢复阅读页底部的 3px 全宽阅读进度条
-        if (g_screen == SCR_READING && !g_pages.empty()) {
+        // 恢复阅读页底部的 3px 全宽整书阅读进度条（v3.12: 同步修复此处仍用章节页码比例的遗漏）
+        if (g_screen == SCR_READING && !g_pages.empty() && !g_chapters.empty()) {
             uint16_t track_bg = dark ? COL_V2_DARK_TRACK : COL_V2_LIGHT_GRAY;
             M5.Display.fillRect(28, SCREEN_H - 18, bw, 3, track_bg);
-            int fw = max(4, (int)((long)bw * (g_page + 1) / g_pages.size()));
+            float ch_frac = (float)(g_page + 1) / (float)g_pages.size();
+            float ratio = constrain(((float)g_ch_idx + ch_frac) / (float)g_chapters.size(), 0.0f, 1.0f);
+            int fw = (ratio > 0.0f) ? min(bw, max(4, (int)(bw * ratio + 0.5f))) : 0;
             M5.Display.fillRect(28, SCREEN_H - 18, fw, 3, fg);
         }
         M5.Display.display(bx - 2, by - 2, bw + 4, bh + 4);
@@ -2857,7 +2867,16 @@ static void apply_bg_pull_sync_if_ready() {
             }
             progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         } else {
-            Serial.printf("[同步线程] 本地已是最新 (本地 ch=%d, 云端 ch=%d)\n", g_ch_idx + 1, cloud_ch_idx + 1);
+            // v3.12: 若本地确实比手机更靠后，顺手把精准 offset + summary 异步推送给手机！
+            bool local_ahead = (cloud_ch_idx < 0) || (g_ch_idx > cloud_ch_idx) ||
+                               (g_ch_idx == cloud_ch_idx && local_off > cp.chapterOffset + 60);
+            if (local_ahead) {
+                Serial.printf("[同步线程] 本地更靠后 (本地 ch=%d off=%d > 云端 ch=%d off=%d)，异步精准推送至手机\n",
+                              g_ch_idx + 1, local_off, cloud_ch_idx + 1, cp.chapterOffset);
+                maybe_upload_progress(true);
+            } else {
+                Serial.printf("[同步线程] 两端进度已一致 (ch=%d)\n", g_ch_idx + 1);
+            }
             if (g_screen == SCR_READING && !g_reader_menu_open) {
                 draw_sync_bottom_bar(100);
                 delay(350);
