@@ -799,6 +799,7 @@ static void book_download_done_mark(const String& bookId, int total);
 static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out, String& format);
 static void toc_cache_save(const String& bookId, const std::vector<ChapterEntry>& chs, const String& format);
 struct BookCacheStat { int cached = 0; int total = 0; bool done = false; bool bgdl = false; bool scanned = false; bool full_scanned = false; };
+static std::map<String, BookCacheStat> g_cache_stats;
 static BookCacheStat book_get_cache_stat(const String& bookId, bool force_rescan = false, bool allow_dir_scan = false);
 static void book_bgdl_enable(const String& bookId);
 static void shelf_cache_save();
@@ -1361,7 +1362,7 @@ static void shelf_load_offline() {
     Serial.printf("[离线] 扫描到 %d 本已下载的书\n", g_shelf.size());
 }
 
-static std::map<String, BookCacheStat> g_cache_stats;
+// g_cache_stats 已前置声明
 
 static void book_save_count_file(const String& bookId, int cnt, int total) {
     if (!storage_sd_ok() || !bookId.length() || cnt < 0) return;
