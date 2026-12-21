@@ -2191,13 +2191,13 @@ static bool detail_cache_load(const String& bookId, BookDetail& d, std::vector<R
         rv.content = r["c"].as<String>();
         if (rv.content.length()) revs.push_back(rv);
     }
-    return d.intro.length() || !revs.empty();
+    return (doc["ok"] | false) || d.intro.length() || !revs.empty();
 }
 
 static void detail_cache_save(const String& bookId, const BookDetail& d, const std::vector<Review>& revs) {
     if (!storage_sd_ok()) return;
-    if (!d.intro.length() && revs.empty()) return; // 空详情不缓存（多半是临时失败）
     JsonDocument doc;
+    doc["ok"] = true;         // v3.4: 个人导入 TXT 无简介无热评也要落盘，避免每次点进详情白发 4 次 HTTP！
     doc["title"] = d.title;   // v0.3.0：离线书架用（书名/作者/封面）
     doc["author"] = d.author;
     doc["cover"] = d.cover;
@@ -2208,8 +2208,7 @@ static void detail_cache_save(const String& bookId, const BookDetail& d, const s
         JsonObject r = arr.add<JsonObject>();
         r["n"] = rv.nick; r["c"] = rv.content;
     }
-    File f = SD.open(detail_cache_path(bookId), "w");
-    if (f) { serializeJson(doc, f); f.close(); }
+    sd_atomic_write_json(detail_cache_path(bookId), doc);
 }
 
 // ---------- 插图开关（按书记忆，SD /weread/imgoff.json；图多的书关掉后不下载不渲染） ----------
@@ -2250,8 +2249,8 @@ static void render_book_detail() {
     draw_status_icons(16);
     canvas.drawFastHLine(28, 68, SCREEN_W - 56, COL_V2_LIGHT_GRAY);
 
-    // 左侧圆角封面
-    String cp = b.cover.length() ? resolve_img(b.cover) : "";
+    // 左侧圆角封面（v3.4: 只读本地缓存，绝不在 UI 线程阻塞联网拉封面！）
+    String cp = b.cover.length() ? img_render::cached(b.cover) : "";
     int drawn = cp.length() ? img_render::draw(&canvas, cp, 28, 92, 168, 232) : 0;
     if (drawn <= 0) {
         draw_v2_book_placeholder(canvas, 28, 92, 168, 232, title);
@@ -2308,7 +2307,7 @@ static void render_book_detail() {
     }
 
     draw_popup_menu();
-    epd_flush(epd_mode_t::epd_quality);
+    epd_flush(epd_mode_t::epd_fast); // v3.4: 详情页用快刷秒进（0.3s 代替 1.7s）
     if (g_touch_q) xQueueReset(g_touch_q);
 }
 
@@ -2320,22 +2319,20 @@ static void open_book_detail(int shelf_idx) {
     g_detail = BookDetail();
     g_reviews.clear();
 
-    // 详情先查缓存：命中则离线直出（简介/评论不重新联网）
-    if (detail_cache_load(b.bookId, g_detail, g_reviews)) {
-        Serial.println("[详情] 缓存命中");
+    // v3.4 极速进详情：个人导入 TXT (CB_ 开头) 本就没有出版简介和热评，直接跳过 4 次阻塞 HTTP，秒进！
+    bool is_personal_txt = b.bookId.startsWith("CB_");
+    if (is_personal_txt || detail_cache_load(b.bookId, g_detail, g_reviews)) {
+        Serial.println(is_personal_txt ? "[详情] 个人导入书，跳过联网简介直出" : "[详情] 缓存命中");
     } else {
         screen_msg("加载详情...", b.title);
-        net_lock();
-        for (int i = 0; i < 2; i++) { // 偶发连接中止重试一次
-            if (weread_api::getBookDetail(b.bookId, g_detail, err)) break;
-            if (i == 0) { Serial.println("[详情] info 重试"); delay(1000); }
+        WifiLease lease;
+        if (lease.acquire(3500)) {
+            net_lock();
+            weread_api::getBookDetail(b.bookId, g_detail, err);
+            weread_api::getHotReviews(b.bookId, g_reviews, 2, err);
+            net_unlock();
+            detail_cache_save(b.bookId, g_detail, g_reviews);
         }
-        for (int i = 0; i < 2; i++) {
-            if (weread_api::getHotReviews(b.bookId, g_reviews, 2, err)) break;
-            if (i == 0) { Serial.println("[详情] 评论重试"); delay(1000); }
-        }
-        net_unlock();
-        detail_cache_save(b.bookId, g_detail, g_reviews);
     }
 
     if (!fetch_toc(b.bookId, err)) {
@@ -2700,7 +2697,7 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
     }
 }
 
-// 继续阅读：先实时查云端精确进度（只进不退），再跳到精准章+页
+// v3.4 极速秒开继续阅读：零阻塞直接从本地进度秒进阅读页（<0.4s），云端最新进度交给 Core 0 NetActor 高优队列后台无感跟进！
 static void continue_reading() {
     if (!g_cur_book.bookId.length() || g_chapters.empty()) return;
     BookEntry& b = g_cur_book;
@@ -2708,61 +2705,24 @@ static void continue_reading() {
     int loc_ch = 0, loc_page = 0;
     bool has_loc = progress_load_local(b.bookId, loc_ch, loc_page);
 
-    // 实时拉一次云端进度（允许短连 WiFi）
-    int srv_ch = -1, srv_off = 0;
-    String srv_sm;
-    bool opened_wifi = false;
-    weread_api::CloudProgress cp;
-    if (WiFi.status() == WL_CONNECTED || ensure_wifi_short_connect(opened_wifi)) {
-        String err;
-        net_lock();
-        if (weread_api::getBookProgress(b.bookId, cp, err)) {
-            if (cp.chapterUid.length()) b.progressChapterUid = cp.chapterUid;
-            b.progress = cp.progress;
-            srv_off = cp.chapterOffset;
-            srv_sm = cp.summary;
-            srv_ch = find_cloud_chapter_idx(cp);
-        }
-        net_unlock();
-    }
-
-    if (srv_ch < 0 && b.progressChapterUid.length()) {
+    int srv_ch = -1;
+    if (b.progressChapterUid.length()) {
         for (int i = 0; i < (int)g_chapters.size(); i++)
             if (g_chapters[i].chapterUid == b.progressChapterUid) { srv_ch = i; break; }
     }
 
-    // 只进不退：云端与本地取更靠后者
-    if (srv_ch >= 0 && (!has_loc || srv_ch > loc_ch)) {
-        ch_idx = srv_ch;
-        page = 0;
-    } else if (has_loc && (srv_ch < 0 || loc_ch > srv_ch)) {
+    if (has_loc && (srv_ch < 0 || loc_ch >= srv_ch)) {
         ch_idx = loc_ch;
         page = loc_page;
-        g_pending_sync = true;
     } else if (srv_ch >= 0) {
         ch_idx = srv_ch;
-        page = has_loc ? loc_page : 0;
+        page = 0;
     }
 
     ch_idx = constrain(ch_idx, 0, (int)g_chapters.size() - 1);
-    Serial.printf("[继续阅读] ch=%d page=%d (srv=%d off=%d loc=%d/%d)\n", ch_idx + 1, page + 1, srv_ch + 1, srv_off, loc_ch + 1, loc_page + 1);
+    Serial.printf("[继续阅读] 秒开 ch=%d page=%d，后台静默同步云端最新进度\n", ch_idx + 1, page + 1);
     open_chapter(ch_idx, page);
-
-    // 若云端有章内偏移或摘要且比当前页更靠后，精准对齐到段/页（支持个人导入 TXT chapterOffset==0 场景！）
-    if (srv_ch == ch_idx && (srv_off > 0 || srv_sm.length() > 0)) {
-        int tp = find_page_for_chapter_offset(srv_off, srv_sm);
-        if (tp > g_page) {
-            g_page = constrain(tp, 0, max(0, (int)g_pages.size() - 1));
-            invalidate_prerender();
-            render_page(epd_mode_t::epd_fast, true);
-            progress_save_local(b.bookId, g_ch_idx, g_page);
-        }
-    }
-    if (g_pending_sync) sync_with_cloud(true, false);
-    // 省电：释放本次 Wi-Fi 租约（若无其他线程用网则自动断射频）
-    if (opened_wifi) {
-        wifi_release(true);
-    }
+    start_bg_pull_sync(b.bookId); // 交由 Core 0 NetActor 高优队列后台拉手机最新进度，绝不卡开书！
 }
 
 // 下载进度屏（含进度条），异步推送不阻塞
