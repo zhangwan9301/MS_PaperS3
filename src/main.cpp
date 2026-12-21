@@ -2320,7 +2320,7 @@ static void open_book_detail(int shelf_idx) {
     g_reviews.clear();
 
     // v3.4 极速进详情：个人导入 TXT (CB_ 开头) 本就没有出版简介和热评，直接跳过 4 次阻塞 HTTP，秒进！
-    bool is_personal_txt = b.bookId.startsWith("CB_");
+    bool is_personal_txt = (strncmp(b.bookId.c_str(), "CB_", 3) == 0);
     if (is_personal_txt || detail_cache_load(b.bookId, g_detail, g_reviews)) {
         Serial.println(is_personal_txt ? "[详情] 个人导入书，跳过联网简介直出" : "[详情] 缓存命中");
     } else {
