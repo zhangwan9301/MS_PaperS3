@@ -975,7 +975,12 @@ static void prefetch5_worker(void*) {
                 net_lock();
                 bool ok = weread_api::getChapterBlocks(bp.bookId, chs[ci], blocks, err);
                 net_unlock();
-                if (ok && !blocks.empty()) {
+                if (ok) {
+                    if (blocks.empty()) {
+                        // 空章节落盘占位，避免单个空章卡死整本后台下载进度
+                        ContentBlock ph; ph.is_image = false; ph.style = 0; ph.text = "（本章无正文内容）";
+                        blocks.push_back(ph);
+                    }
                     blocks_cache_save(bp.bookId, chs[ci].chapterUid, blocks);
                     done_cnt++;
                     if (done_cnt % 10 == 0 || done_cnt == total) {
@@ -1024,6 +1029,7 @@ static void net_worker(void*) {
     UploadJob uj;
     PrefetchJob pf;
     for (;;) {
+        if (!g_boot_done) { vTaskDelay(pdMS_TO_TICKS(300)); continue; } // v2.26: setup 未完成前禁止抢占网络/状态
         // 章节预取优先（用户马上要看）；队列空时挂起等待（省电断网时直接跳过）
         if (xQueueReceive(g_prefetch_q, &pf, pdMS_TO_TICKS(2000)) == pdTRUE) {
             if (WiFi.status() != WL_CONNECTED) continue;
@@ -1105,11 +1111,13 @@ static void net_worker(void*) {
             net_unlock();
             continue;
         }
-        // 没有预取任务时处理上传
+        // 没有预取任务时处理上传（v2.26: 持有 WifiLease 防止后台任务中途断网）
         if (g_upload_q && xQueueReceive(g_upload_q, &uj, 0) == pdTRUE) {
             static unsigned long last_up = 0;
             if (millis() - last_up < 30000) continue; // 上传节流 30s
             last_up = millis();
+            WifiLease lease;
+            if (!lease.acquire(3500)) continue;
             net_lock();
             String err;
             if (weread_api::uploadProgress(uj.bookId, uj.uid, uj.cidx, uj.pct, err))
@@ -2175,6 +2183,7 @@ static void sync_worker(void*) {
     SyncReq req;
     for (;;) {
         if (xQueueReceive(g_sync_q, &req, portMAX_DELAY) != pdTRUE) continue;
+        while (!g_boot_done) vTaskDelay(pdMS_TO_TICKS(100)); // v2.26: 等 setup 完成再联网
         String bid(req.bookId);
         if (!bid.length()) continue;
         g_bg_sync_running = true;
@@ -2567,18 +2576,15 @@ static void download_all() {
             xQueueReceive(g_touch_q, &pt, 0);
             xQueueReset(g_touch_q);
             weread_api::g_net_cancel = true; // 通知网络层停止后续请求
-            net_unlock(); // 先放锁再等，让进行中的请求走完
-            // 等网络层退出（最多等一个 HTTP 超时周期 + 余量）
+            // v2.26: 修复原先未持锁却调用 net_unlock / 又漏释放 net_lock 导致整机永久死锁的 Bug！
             unsigned long wait0 = millis();
             while (millis() - wait0 < 25000) {
                 delay(200);
-                // 锁可拿了 = 网络层已退出临界区
                 if (xSemaphoreTakeRecursive(g_net_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
                     xSemaphoreGiveRecursive(g_net_mtx);
                     break;
                 }
             }
-            net_lock(); // 恢复锁状态（后面 net_unlock 配对）
             weread_api::g_net_cancel = false;
             screen_msg("下载已取消", b.title, String("已完成 ") + done + "/" + total);
             render_book_detail();
@@ -2928,8 +2934,7 @@ static void open_chapter(int ch_idx, int page) {
     ChapterEntry& ch = g_chapters[ch_idx];
     g_title = ch.title; // 提前设置：拉取进度屏要用（否则显示上一章的旧标题）
 
-    // 先查 SD 缓存，未命中再走网络（若当前为省电断网状态则自动短连 Wi-Fi 拉取本章，拉完即断）
-    net_lock();
+    // v2.26: 先无锁查 SD 缓存！命中时完全不碰 net_lock()，彻底消除翻章被 Core 0 后台下载阻塞的优先级反转！
     bool from_cache = blocks_cache_load(b.bookId, ch.chapterUid, g_blocks);
     bool opened_wifi_for_ch = false;
     if (from_cache) {
@@ -2937,10 +2942,9 @@ static void open_chapter(int ch_idx, int page) {
     } else {
         screen_msg("拉取正文...", ch.title);
         if (WiFi.status() != WL_CONNECTED) {
-            net_unlock();
             ensure_wifi_short_connect(opened_wifi_for_ch);
-            net_lock();
         }
+        net_lock();
         String err;
         // v2.15: 去掉单章拉取期间的 4 次中间刷屏(每次耗时 250ms)，直接省下整整 1 秒！
         g_stage_ui_ok = false;
@@ -2954,7 +2958,7 @@ static void open_chapter(int ch_idx, int page) {
         g_stage_ui_ok = false;
         if (!ok) {
             net_unlock();
-            if (opened_wifi_for_ch) WiFi.disconnect(true, false);
+            if (opened_wifi_for_ch) wifi_release(true); // v2.26: 修复直接 WiFi.disconnect 导致的引用计数泄漏
             Serial.println("[错误] 正文: " + err);
             // 失败页：点按=重试，顶部=返回（详情/书架）
             if (chapter_fail_wait(err)) { open_chapter(ch_idx, page); return; }
@@ -2963,8 +2967,8 @@ static void open_chapter(int ch_idx, int page) {
             return;
         }
         blocks_cache_save(b.bookId, ch.chapterUid, g_blocks);
+        net_unlock();
     }
-    net_unlock();
     if (opened_wifi_for_ch) {
         wifi_release(true);
     }
@@ -4297,7 +4301,7 @@ void setup() {
 
     // 触摸采集任务（10ms 高频，渲染/刷新期间也不丢点按）
     g_touch_q = xQueueCreate(8, sizeof(TouchPoint));
-    xTaskCreatePinnedToCore(touch_task, "touch", 4096, NULL, 2, NULL, 1);
+    xTaskCreatePinnedToCore(touch_task, "touch", 4096, NULL, 3, NULL, 1);
 
     // USB 插入检测（GPIO5，UserDemo 同款）：接着 USB 时禁止自动休眠
     gpio_reset_pin(GPIO_NUM_5);
@@ -4800,7 +4804,7 @@ extern "C"
 
     void app_main(void)
     {
-        BaseType_t rc = xTaskCreatePinnedToCore(MainTask, "MainTask", 32768, NULL, 1, NULL, 1);
+        BaseType_t rc = xTaskCreatePinnedToCore(MainTask, "MainTask", 32768, NULL, 2, NULL, 1);
         (void)rc;
     }
 #ifdef __cplusplus
