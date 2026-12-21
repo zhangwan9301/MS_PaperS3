@@ -2182,8 +2182,9 @@ static void toc_tsv_save(const String& bookId, const std::vector<ChapterEntry>& 
         int n = snprintf(idx_buf, sizeof(idx_buf), "%d", ce.chapterIdx);
         out.append(idx_buf, n);
         out += '\t';
+        const char* ts = ce.title.c_str();
         for (size_t k = 0; k < ce.title.length(); k++) {
-            char c = ce.title[k];
+            char c = ts[k];
             out += (c == '\t' || c == '\r' || c == '\n') ? ' ' : c;
         }
         out += '\t';
@@ -2237,25 +2238,28 @@ static bool toc_tsv_load(const String& bookId, std::vector<ChapterEntry>& out, S
         while (le < rn && buf[le] != '\n') le++;
         size_t e = le;
         if (e > pos && buf[e - 1] == '\r') e--;
-        // fields: uid \t idx \t title \t tar
-        const char* p = buf + pos;
+        // fields: uid \t idx \t title \t tar（直接原地写 '\0' 切片，零拷贝极速赋值给 PsString！）
+        char* p = buf + pos;
         size_t len = e - pos;
-        const char* t1 = (const char*)memchr(p, '\t', len);
+        p[len] = '\0';
+        char* t1 = (char*)memchr(p, '\t', len);
         if (t1) {
+            *t1 = '\0';
             size_t r1 = len - (size_t)(t1 - p) - 1;
-            const char* t2 = (const char*)memchr(t1 + 1, '\t', r1);
+            char* t2 = (char*)memchr(t1 + 1, '\t', r1);
             if (t2) {
+                *t2 = '\0';
                 size_t r2 = len - (size_t)(t2 - p) - 1;
-                const char* t3 = (const char*)memchr(t2 + 1, '\t', r2);
+                char* t3 = (char*)memchr(t2 + 1, '\t', r2);
                 ChapterEntry ce;
-                ce.chapterUid.concat(p, (unsigned int)(t1 - p));
+                ce.chapterUid = p;
                 ce.chapterIdx = atoi(t1 + 1);
                 if (t3) {
-                    ce.title.concat(t2 + 1, (unsigned int)(t3 - (t2 + 1)));
-                    size_t tar_len = (size_t)((p + len) - (t3 + 1));
-                    if (tar_len > 0) ce.tar.concat(t3 + 1, (unsigned int)tar_len);
+                    *t3 = '\0';
+                    ce.title = t2 + 1;
+                    if (*(t3 + 1) != '\0') ce.tar = t3 + 1;
                 } else {
-                    ce.title.concat(t2 + 1, (unsigned int)((p + len) - (t2 + 1)));
+                    ce.title = t2 + 1;
                 }
                 if (ce.chapterUid.length()) out.push_back(std::move(ce));
             }
