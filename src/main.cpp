@@ -842,7 +842,28 @@ static bool progress_load_local(const String& bookId, int& ch_idx, int& page) {
     return ch_idx > 0 || page > 0;
 }
 
-// ---------- 后台网络任务（下一章预取 + 进度上传，不占翻页路径） ----------
+static uint64_t fnv1a_64(const char* s, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) { h ^= (uint8_t)s[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+static volatile bool g_prog_dirty = false;
+static unsigned long g_prog_dirty_ms = 0;
+static unsigned long g_prerender_due_ms = 0;
+
+static void progress_mark_dirty() {
+    g_prog_dirty = true;
+    g_prog_dirty_ms = millis();
+}
+
+static void progress_flush_if_dirty(bool force = false) {
+    if (!g_prog_dirty) return;
+    if (!force && millis() - g_prog_dirty_ms < 2500) return;
+    g_prog_dirty = false;
+    g_last_progsave_ms = 0; // 允许落盘
+    progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
+}
 static SemaphoreHandle_t g_net_mtx = nullptr; // 网络/共享资源互斥（递归锁）
 static void net_lock()   { if (g_net_mtx) xSemaphoreTakeRecursive(g_net_mtx, portMAX_DELAY); }
 static void net_unlock() { if (g_net_mtx) xSemaphoreGiveRecursive(g_net_mtx); }
@@ -1333,9 +1354,9 @@ static void net_actor_worker(void*) {
             int total = (int)chs.size();
             int start_idx = constrain(bp.start_ch, 0, total - 1);
 
-            // v2.27: 一次 O(N) 遍历目录装入哈希表（每 16 个文件让出 CPU，耗时 <0.3s 彻底消除 task_wdt），
-            //        同时立刻更新精确「已下 X/总章数」并持久化到 count.txt！
-            std::unordered_set<std::string> cached_files;
+            // v3.10: 用紧凑 64-bit FNV-1a 哈希有序数组代替 unordered_set<string>（省 50KB 内部 DMA SRAM，彻底消灭 esp-aes 内存不足！）
+            std::vector<uint64_t> cached_hashes;
+            cached_hashes.reserve(min(total + 32, 2048));
             {
                 String dir_path = String(SD_CACHE_DIR) + "/" + bp.bookId;
                 File d = SD.open(dir_path.c_str());
@@ -1350,7 +1371,7 @@ static void net_actor_worker(void*) {
                                 const char* base = slash ? (slash + 1) : nm;
                                 size_t blen = strlen(base);
                                 if (blen > 4 && strcmp(base + blen - 4, ".blk") == 0) {
-                                    cached_files.insert(std::string(base, blen));
+                                    cached_hashes.push_back(fnv1a_64(base, blen));
                                 }
                             }
                         }
@@ -1360,7 +1381,9 @@ static void net_actor_worker(void*) {
                     d.close();
                 }
             }
-            int exact_cached = (int)cached_files.size();
+            std::sort(cached_hashes.begin(), cached_hashes.end());
+            cached_hashes.erase(std::unique(cached_hashes.begin(), cached_hashes.end()), cached_hashes.end());
+            int exact_cached = (int)cached_hashes.size();
             if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
                 BookCacheStat& st = g_cache_stats[bp.bookId];
                 st.cached = exact_cached;
@@ -1384,10 +1407,12 @@ static void net_actor_worker(void*) {
                     break;
                 }
                 int ci = (start_idx + step) % total;
-                std::string fname = std::string("ch_") + chs[ci].chapterUid.c_str() + ".blk";
-                if (cached_files.count(fname)) {
+                char fn_buf[64];
+                int fn_len = snprintf(fn_buf, sizeof(fn_buf), "ch_%s.blk", chs[ci].chapterUid.c_str());
+                uint64_t fh = fnv1a_64(fn_buf, (size_t)fn_len);
+                if (std::binary_search(cached_hashes.begin(), cached_hashes.end(), fh)) {
                     done_cnt++;
-                    if ((step & 63) == 63) vTaskDelay(1); // O(1) 内存命中，偶尔让出即可
+                    if ((step & 63) == 63) vTaskDelay(1); // O(log N) 内存命中，零堆分配
                     continue;
                 }
                 any_missing_at_all = true;
@@ -1414,9 +1439,10 @@ static void net_actor_worker(void*) {
                         blocks.push_back(ph);
                     }
                     blocks_cache_save(bp.bookId, chs[ci].chapterUid, blocks);
-                    cached_files.insert(fname);
+                    auto ins_it = std::lower_bound(cached_hashes.begin(), cached_hashes.end(), fh);
+                    if (ins_it == cached_hashes.end() || *ins_it != fh) cached_hashes.insert(ins_it, fh);
                     done_cnt++;
-                    int cur_cached = (int)cached_files.size();
+                    int cur_cached = (int)cached_hashes.size();
                     if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
                         BookCacheStat& st = g_cache_stats[bp.bookId];
                         st.cached = cur_cached;
@@ -2054,6 +2080,7 @@ static void show_shelf(bool fast) {
     bool transition = (g_screen != SCR_SHELF);
     if (transition && g_screen == SCR_READING) {
         g_reader_menu_open = false;
+        progress_flush_if_dirty(true); // v3.10: 离开阅读页时把脏进度立刻落盘
         maybe_upload_progress(true); // v2.25: 异步推云端，秒进书架绝不阻塞等待网络锁！
     }
     g_screen = SCR_SHELF;
@@ -3834,16 +3861,18 @@ static void turn_page(int delta) {
         if (do_full) M5.Display.waitDisplay();
         g_last_drawn_hhmm = g_prerender_hhmm;
         unsigned long t1 = millis();
-        progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
-        prerender_next_page();
-        Serial.printf("[翻页-PSRAM秒刷] %d/%d 推屏 %lu ms (预渲染已备好)\n",
+        // v3.10: 翻页热路径 0 次 SD 写入、0 次同步预渲染！延迟 180ms 预渲染、闲置 2.5s 异步落盘，连翻丝滑到底！
+        progress_mark_dirty();
+        g_prerender_valid = false;
+        g_prerender_due_ms = millis() + 180;
+        Serial.printf("[翻页-PSRAM秒刷] %d/%d 推屏 %lu ms\n",
                       g_page + 1, (int)g_pages.size(), t1 - t0);
         return;
     }
 
     render_page(mode, false);
     unsigned long t1 = millis();
-    progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
+    progress_mark_dirty();
     Serial.printf("[翻页] %d/%d 渲染+推送 %lu ms\n", g_page + 1, (int)g_pages.size(), t1 - t0);
 }
 
@@ -4959,6 +4988,13 @@ void loop() {
     // v2.25: 后台书架刷新/缓存章数统计到位后，主线程安全合入 g_shelf
     apply_bg_shelf_if_ready();
 
+    // v3.10: 翻页后延迟预渲染下一页 + 闲置 2.5s 批量落盘进度（完全移出翻页热路径！）
+    if (g_prerender_due_ms && g_screen == SCR_READING && !g_reader_menu_open && (long)(millis() - g_prerender_due_ms) >= 0) {
+        g_prerender_due_ms = 0;
+        if (!g_touch_q || uxQueueMessagesWaiting(g_touch_q) == 0) prerender_next_page();
+    }
+    progress_flush_if_dirty(false);
+
     // v2.19: 右下角时间每跳 1 分钟自动局部刷新（绝不闪动正文）
     refresh_clock_corner_if_minute_changed();
 
@@ -5096,10 +5132,11 @@ void loop() {
             const char* sn = (g_screen == SCR_SHELF) ? "SHELF" : (g_screen == SCR_BOOK) ? "BOOK"
                            : (g_screen == SCR_READING) ? "READING" : (g_screen == SCR_TOC) ? "TOC"
                            : (g_screen == SCR_FONT) ? "FONT" : "SETTINGS";
-            Serial.printf("[status] scr=%s book=%s ch=%d/%d page=%d/%d batt=%d%% chg=%d hi_q=%u\n",
+            Serial.printf("[status] scr=%s book=%s ch=%d/%d page=%d/%d batt=%d%% chg=%d hi_q=%u int_ram=%uKB\n",
                           sn, g_cur_book.title.c_str(), g_ch_idx + 1, (int)g_chapters.size(),
                           g_page + 1, (int)g_pages.size(), (int)g_cached_batt, (int)g_cached_charging,
-                          g_net_hi_q ? (unsigned)uxQueueMessagesWaiting(g_net_hi_q) : 0U);
+                          g_net_hi_q ? (unsigned)uxQueueMessagesWaiting(g_net_hi_q) : 0U,
+                          (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
             return;
         }
         if (line == "books") { // 打印当前书架（测试用）
