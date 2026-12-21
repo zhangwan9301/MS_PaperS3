@@ -12,6 +12,8 @@
 #include <SPI.h>
 #include <ArduinoJson.h>
 #include <algorithm>
+#include <unordered_set>
+#include <string>
 #include <time.h>
 #include <mbedtls/platform.h>
 #include <esp_heap_caps.h>
@@ -790,6 +792,7 @@ static volatile bool g_boot_shelf_synced = false;  // v2.25: 开机已在线拉�
 static SemaphoreHandle_t g_stat_mtx = nullptr;     // v2.25: 保护 g_cache_stats 与 g_pending_shelf（杜绝双核竞争卡死）
 static std::vector<BookEntry> g_pending_shelf;
 static volatile bool g_pending_shelf_ready = false;
+static volatile bool g_shelf_stat_updated = false; // v2.27: 后台算完精确已下章数后自动刷新一次书架显示
 
 static bool book_download_done(const String& bookId, int total);
 static void book_download_done_mark(const String& bookId, int total);
@@ -802,22 +805,39 @@ static void shelf_cache_save();
 static bool g_popup_menu_open = false;
 static void show_shelf(bool fast = false);
 
+static void book_save_count_file(const String& bookId, int cnt, int total = 0);
 static void apply_bg_shelf_if_ready() {
-    if (!g_pending_shelf_ready || !g_stat_mtx) return;
-    std::vector<BookEntry> fresh;
-    if (xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (g_pending_shelf_ready) {
-            fresh.swap(g_pending_shelf);
-            g_pending_shelf_ready = false;
+    if (g_pending_shelf_ready && g_stat_mtx) {
+        std::vector<BookEntry> fresh;
+        if (xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
+            if (g_pending_shelf_ready) {
+                fresh.swap(g_pending_shelf);
+                g_pending_shelf_ready = false;
+            }
+            xSemaphoreGive(g_stat_mtx);
         }
-        xSemaphoreGive(g_stat_mtx);
+        if (!fresh.empty()) {
+            g_shelf = fresh;
+            sort_shelf_recent();
+            shelf_cache_save();
+            Serial.printf("[后台书架] 主线程已安全合入 %d 本书\n", (int)g_shelf.size());
+            if (g_screen == SCR_SHELF && !g_popup_menu_open) {
+                g_shelf_stat_updated = false;
+                show_shelf(true);
+                return;
+            }
+        }
     }
-    if (fresh.empty()) return;
-    g_shelf = fresh;
-    sort_shelf_recent();
-    shelf_cache_save();
-    Serial.printf("[后台书架] 主线程已安全合入 %d 本书\n", (int)g_shelf.size());
-    if (g_screen == SCR_SHELF && !g_popup_menu_open) show_shelf(true);
+    if (g_shelf_stat_updated) {
+        static unsigned long last_sr = 0;
+        if (g_screen != SCR_SHELF) {
+            g_shelf_stat_updated = false;
+        } else if (!g_popup_menu_open && millis() - last_sr > 3000) {
+            g_shelf_stat_updated = false;
+            last_sr = millis();
+            show_shelf(true);
+        }
+    }
 }
 
 static void prefetch5_worker(void*) {
@@ -945,6 +965,46 @@ static void prefetch5_worker(void*) {
 
             int total = (int)chs.size();
             int start_idx = constrain(bp.start_ch, 0, total - 1);
+
+            // v2.27: 一次 O(N) 遍历目录装入哈希表（每 16 个文件让出 CPU，耗时 <0.3s 彻底消除 task_wdt），
+            //        同时立刻更新精确「已下 X/总章数」并持久化到 count.txt！
+            std::unordered_set<std::string> cached_files;
+            {
+                String dir_path = String(SD_CACHE_DIR) + "/" + bp.bookId;
+                File d = SD.open(dir_path.c_str());
+                if (d) {
+                    File e;
+                    int sc = 0;
+                    while ((e = d.openNextFile())) {
+                        if (!e.isDirectory()) {
+                            const char* nm = e.name();
+                            if (nm) {
+                                const char* slash = strrchr(nm, '/');
+                                const char* base = slash ? (slash + 1) : nm;
+                                size_t blen = strlen(base);
+                                if (blen > 4 && strcmp(base + blen - 4, ".blk") == 0) {
+                                    cached_files.insert(std::string(base, blen));
+                                }
+                            }
+                        }
+                        e.close();
+                        if ((++sc & 15) == 0) vTaskDelay(1);
+                    }
+                    d.close();
+                }
+            }
+            int exact_cached = (int)cached_files.size();
+            if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                BookCacheStat& st = g_cache_stats[bp.bookId];
+                st.cached = exact_cached;
+                st.total = total;
+                st.scanned = true;
+                st.full_scanned = true;
+                xSemaphoreGive(g_stat_mtx);
+            }
+            book_save_count_file(bp.bookId, exact_cached, total);
+            g_shelf_stat_updated = true;
+
             int done_cnt = 0;
             bool book_failed = false;
 
@@ -954,8 +1014,10 @@ static void prefetch5_worker(void*) {
                     break;
                 }
                 int ci = (start_idx + step) % total;
-                if (blocks_cache_exists(bp.bookId, chs[ci].chapterUid)) {
+                std::string fname = std::string("ch_") + chs[ci].chapterUid.c_str() + ".blk";
+                if (cached_files.count(fname)) {
                     done_cnt++;
+                    if ((step & 63) == 63) vTaskDelay(1); // O(1) 内存命中，偶尔让出即可
                     continue;
                 }
                 any_missing_at_all = true;
@@ -982,8 +1044,11 @@ static void prefetch5_worker(void*) {
                         blocks.push_back(ph);
                     }
                     blocks_cache_save(bp.bookId, chs[ci].chapterUid, blocks);
+                    cached_files.insert(fname);
                     done_cnt++;
                     if (done_cnt % 10 == 0 || done_cnt == total) {
+                        book_save_count_file(bp.bookId, done_cnt, total);
+                        g_shelf_stat_updated = true;
                         Serial.printf("[全书架同步] 《%s》后台缓存进度 %d/%d\n",
                                       bp.title.c_str(), done_cnt, total);
                     }
@@ -1298,10 +1363,14 @@ static void shelf_load_offline() {
 
 static std::map<String, BookCacheStat> g_cache_stats;
 
-static void book_save_count_file(const String& bookId, int cnt) {
+static void book_save_count_file(const String& bookId, int cnt, int total) {
     if (!storage_sd_ok() || !bookId.length() || cnt < 0) return;
     File f = SD.open(book_cache_dir(bookId) + "/count.txt", "w");
-    if (f) { f.println(cnt); f.close(); }
+    if (f) {
+        if (total > 0) f.printf("%d/%d\n", cnt, total);
+        else f.println(cnt);
+        f.close();
+    }
 }
 
 static void book_bgdl_enable(const String& bookId) {
@@ -1346,8 +1415,15 @@ static BookCacheStat book_get_cache_stat(const String& bookId, bool force_rescan
         if (!st.done) {
             File cf = SD.open((dir_path + "/count.txt").c_str(), "r");
             if (cf) {
-                st.cached = cf.readStringUntil('\n').toInt();
+                String line = cf.readStringUntil('\n');
                 cf.close();
+                int sl = line.indexOf('/');
+                if (sl > 0) {
+                    st.cached = line.substring(0, sl).toInt();
+                    st.total  = line.substring(sl + 1).toInt();
+                } else {
+                    st.cached = line.toInt();
+                }
                 st.full_scanned = true;
             } else if (allow_dir_scan) {
                 // 仅允许 Core 0 后台线程做一次目录遍历，算完写入 count.txt 以后永不再扫
@@ -1416,16 +1492,17 @@ static void blocks_cache_save(const String& bookId, const String& chapterUid, co
     }
     f.close();
     if (!existed) {
-        int new_cnt = -1;
+        int new_cnt = -1, cur_tot = 0;
         if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
             auto it = g_cache_stats.find(bookId);
             if (it != g_cache_stats.end() && it->second.full_scanned) {
                 it->second.cached++;
                 new_cnt = it->second.cached;
+                cur_tot = it->second.total;
             }
             xSemaphoreGive(g_stat_mtx);
         }
-        if (new_cnt > 0 && (new_cnt % 5 == 0)) book_save_count_file(bookId, new_cnt);
+        if (new_cnt > 0 && (new_cnt % 5 == 0)) book_save_count_file(bookId, new_cnt, cur_tot);
     }
 }
 
@@ -1684,10 +1761,12 @@ static void show_shelf(bool fast) {
             String ds = "已缓存";
             drawUIGray(ds, SCREEN_W - 28 - textWidthUI(ds), y + 48, 68, 255, false);
         } else if (cst.cached > 0) {
-            String ds = "已下" + String(cst.cached) + "章";
+            String ds = (cst.total > 0)
+                      ? ("已下" + String(cst.cached) + "/" + String(cst.total) + "章")
+                      : ("已下" + String(cst.cached) + "章");
             drawUIGray(ds, SCREEN_W - 28 - textWidthUI(ds), y + 48, 68, 255, false);
         } else if (cst.cached < 0) {
-            String ds = "已缓存部分";
+            String ds = "统计中...";
             drawUIGray(ds, SCREEN_W - 28 - textWidthUI(ds), y + 48, 68, 255, false);
         } else if (cst.bgdl) {
             String ds = "后台下载中";
@@ -1908,8 +1987,9 @@ static void render_book_detail() {
     canvas.drawRoundRect(306, 356, 206, 64, 32, COL_V2_BLACK);
     canvas.drawRoundRect(307, 357, 204, 62, 31, COL_V2_BLACK);
     String dl_label = dl_done ? "已缓存完毕"
+                    : (dst.cached > 0 && dst.total > 0) ? ("已下" + String(dst.cached) + "/" + String(dst.total))
                     : (dst.cached > 0) ? ("已下" + String(dst.cached) + "章")
-                    : (dst.cached < 0) ? "续传缓存中"
+                    : (dst.cached < 0) ? "统计中..."
                     : dst.bgdl ? "后台下载中" : "后台下载";
     drawUI(dl_label, 306 + (206 - textWidthUI(dl_label)) / 2, 372);
 
