@@ -2051,14 +2051,14 @@ static void show_shelf(bool fast) {
         // v2.23: 显示每本书的缓存状态；全新未下载的书提供显眼「+后台下载」确认胶囊按钮！
         BookCacheStat cst = book_get_cache_stat(b.bookId);
         if (b.author.length()) {
-            drawUIGray(truncate_px(b.author, SCREEN_W - tx0 - 160), tx0, y + 48, 95, 255, false);
+            drawUIGray(truncate_px(b.author, SCREEN_W - tx0 - 196), tx0, y + 48, 95, 255, false);
         }
         if (cst.done) {
             String ds = "已缓存";
             drawUIGray(ds, SCREEN_W - 28 - textWidthUI(ds), y + 48, 68, 255, false);
         } else if (cst.cached > 0) {
             String ds = (cst.total > 0)
-                      ? ("已下" + String(cst.cached) + "/" + String(cst.total) + "章")
+                      ? (String(cst.cached) + "/" + String(cst.total) + "章")
                       : ("已下" + String(cst.cached) + "章");
             drawUIGray(ds, SCREEN_W - 28 - textWidthUI(ds), y + 48, 68, 255, false);
         } else if (cst.cached < 0) {
@@ -2272,21 +2272,22 @@ static void render_book_detail() {
     String pg_s = "已读 " + String(prog) + "% · " + String(g_chapters.size()) + " 章";
     drawUIGray(pg_s, x0, bar_y + 14, 95);
 
-    // 主次胶囊按钮：实心黑底白字「继续阅读」+ 白底黑框「后台下载 / 后台下载中 / 已缓存」
+    // 主次胶囊按钮：实心黑底白字「继续阅读」(宽232) + 白底黑框「下载进度」(宽236，彻底不出圈！)
     BookCacheStat dst = book_get_cache_stat(b.bookId);
     bool dl_done = dst.done || book_download_done(b.bookId, g_chapters.size());
-    canvas.fillRoundRect(28, 356, 260, 64, 32, COL_V2_BLACK);
-    drawUIWhiteOnBlack("继续阅读", 28 + (260 - textWidthUI("继续阅读")) / 2, 372, true);
+    canvas.fillRoundRect(28, 356, 232, 64, 32, COL_V2_BLACK);
+    drawUIWhiteOnBlack("继续阅读", 28 + (232 - textWidthUI("继续阅读")) / 2, 372, true);
 
-    canvas.fillRoundRect(306, 356, 206, 64, 32, COL_V2_WHITE);
-    canvas.drawRoundRect(306, 356, 206, 64, 32, COL_V2_BLACK);
-    canvas.drawRoundRect(307, 357, 204, 62, 31, COL_V2_BLACK);
+    canvas.fillRoundRect(276, 356, 236, 64, 32, COL_V2_WHITE);
+    canvas.drawRoundRect(276, 356, 236, 64, 32, COL_V2_BLACK);
+    canvas.drawRoundRect(277, 357, 234, 62, 31, COL_V2_BLACK);
     String dl_label = dl_done ? "已缓存完毕"
-                    : (dst.cached > 0 && dst.total > 0) ? ("已下" + String(dst.cached) + "/" + String(dst.total))
+                    : (dst.cached > 0 && dst.total > 0) ? (String(dst.cached) + "/" + String(dst.total) + "章")
                     : (dst.cached > 0) ? ("已下" + String(dst.cached) + "章")
                     : (dst.cached < 0) ? "统计中..."
                     : dst.bgdl ? "后台下载中" : "后台下载";
-    drawUI(dl_label, 306 + (206 - textWidthUI(dl_label)) / 2, 372);
+    dl_label = truncate_px(dl_label, 212);
+    drawUI(dl_label, 276 + (236 - textWidthUI(dl_label)) / 2, 372);
 
     // 功能选项圆角卡：查看目录 + 正文插图显示开关
     canvas.drawRoundRect(28, 446, SCREEN_W - 56, 112, 14, COL_V2_LIGHT_GRAY);
@@ -4252,8 +4253,8 @@ static void handle_book_touch(int x, int y) {
     }
     // 主次胶囊按钮区 (y=356..420)
     if (y >= 346 && y <= 430) {
-        if (x >= 20 && x <= 296)  { Serial.println("[触摸] 继续阅读"); continue_reading(); return; }
-        if (x >= 300 && x <= 520) {
+        if (x >= 20 && x <= 264)  { Serial.println("[触摸] 继续阅读"); continue_reading(); return; }
+        if (x >= 272 && x <= 520) {
             BookCacheStat dst = book_get_cache_stat(g_cur_book.bookId);
             if (dst.done || book_download_done(g_cur_book.bookId, g_chapters.size())) {
                 Serial.println("[触摸] 已缓存完毕，忽略重复下载");
@@ -4895,6 +4896,16 @@ void loop() {
         }
         if (line == "time") { // 诊断：当前时钟（签名请求 ct 依赖正确校时）
             Serial.printf("[time] unix=%lu millis=%lu\n", (unsigned long)time(nullptr), (unsigned long)(millis() / 1000));
+            return;
+        }
+        if (line == "status") { // v3.5 只读状态查询（绝不触发刷屏）
+            const char* sn = (g_screen == SCR_SHELF) ? "SHELF" : (g_screen == SCR_BOOK) ? "BOOK"
+                           : (g_screen == SCR_READING) ? "READING" : (g_screen == SCR_TOC) ? "TOC"
+                           : (g_screen == SCR_FONT) ? "FONT" : "SETTINGS";
+            Serial.printf("[status] scr=%s book=%s ch=%d/%d page=%d/%d batt=%d%% chg=%d hi_q=%u\n",
+                          sn, g_cur_book.title.c_str(), g_ch_idx + 1, (int)g_chapters.size(),
+                          g_page + 1, (int)g_pages.size(), (int)g_cached_batt, (int)g_cached_charging,
+                          g_net_hi_q ? (unsigned)uxQueueMessagesWaiting(g_net_hi_q) : 0U);
             return;
         }
         if (line == "books") { // 打印当前书架（测试用）
