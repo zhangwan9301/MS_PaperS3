@@ -659,23 +659,79 @@ static void layout_apply() {
     g_page = constrain(g_page, 0, (int)g_pages.size() - 1);
 }
 
+// ---------- v3.0 单核 I2C 电源缓存 + SD 原子写工具（彻底消灭跨核抢 I2C 与半截损坏文件） ----------
+static volatile int  g_cached_batt = 80;
+static volatile bool g_cached_charging = false;
+static SemaphoreHandle_t g_sd_mtx = nullptr;
+
+static void v3_sample_power_if_due(bool force = false) {
+    static unsigned long last_ms = 0;
+    if (!force && millis() - last_ms < 5000) return;
+    last_ms = millis();
+    int b = M5.Power.getBatteryLevel();
+    if (b >= 0) g_cached_batt = b;
+    g_cached_charging = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+}
+
+static bool sd_atomic_write_json(const String& path, const JsonDocument& doc) {
+    if (!storage_sd_ok()) return false;
+    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
+    String tmp = path + ".tmp";
+    File w = SD.open(tmp.c_str(), "w");
+    bool ok = false;
+    if (w) {
+        size_t n = serializeJson(doc, w);
+        w.flush();
+        w.close();
+        if (n > 0) {
+            if (SD.exists(path.c_str())) SD.remove(path.c_str());
+            ok = SD.rename(tmp.c_str(), path.c_str());
+        } else {
+            SD.remove(tmp.c_str());
+        }
+    }
+    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
+    return ok;
+}
+
+static bool sd_atomic_write_text(const String& path, const String& content) {
+    if (!storage_sd_ok()) return false;
+    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
+    String tmp = path + ".tmp";
+    File w = SD.open(tmp.c_str(), "w");
+    bool ok = false;
+    if (w) {
+        size_t n = w.print(content);
+        w.flush();
+        w.close();
+        if (n == content.length()) {
+            if (SD.exists(path.c_str())) SD.remove(path.c_str());
+            ok = SD.rename(tmp.c_str(), path.c_str());
+        } else {
+            SD.remove(tmp.c_str());
+        }
+    }
+    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
+    return ok;
+}
+
 // ---------- 阅读进度：本地（SD /weread/progress.json）+ 云端上传 ----------
 static void progress_save_local(const String& bookId, int ch_idx, int page) {
     if (!storage_sd_ok()) return;
     if (millis() - g_last_progsave_ms < 3000) return; // 翻页节流 3s
     g_last_progsave_ms = millis();
     JsonDocument doc;
+    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
     File f = SD.open("/weread/progress.json", "r");
     if (f) { deserializeJson(doc, f); f.close(); }
+    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
     JsonObject o = doc[bookId].to<JsonObject>();
     o["c"] = ch_idx; o["p"] = page;
     // v0.3.0：加存书名（离线书架兜底用，避免"未知书名"）
     if (g_cur_book.bookId == bookId && g_cur_book.title.length()) o["t"] = g_cur_book.title;
-    File w = SD.open("/weread/progress.json", "w");
-    if (w) { serializeJson(doc, w); w.close(); }
+    sd_atomic_write_json("/weread/progress.json", doc);
 
-    // 同步写"上次阅读位置"标记：任何方式重启（含电源键硬复位）后开机直接恢复到本页，
-    // 体验等同"短按休眠、短按唤醒"（其他 PaperS3 项目也是断电+状态恢复的路子）
+    // 同步写"上次阅读位置"标记：任何方式重启（含电源键硬复位）后开机直接恢复到本页
     JsonDocument st;
     st["bookId"] = bookId;
     st["c"] = ch_idx;
@@ -683,8 +739,7 @@ static void progress_save_local(const String& bookId, int ch_idx, int page) {
     st["title"] = g_cur_book.title;   // 快速恢复用（不依赖书架加载）
     st["cover"] = g_cur_book.cover;
     st["format"] = g_format;
-    File sf = SD.open("/weread/state.json", "w");
-    if (sf) { serializeJson(st, sf); sf.close(); }
+    sd_atomic_write_json("/weread/state.json", st);
 }
 
 static bool progress_load_local(const String& bookId, int& ch_idx, int& page) {
@@ -706,8 +761,7 @@ static SemaphoreHandle_t g_net_mtx = nullptr; // 网络/共享资源互斥（递
 static void net_lock()   { if (g_net_mtx) xSemaphoreTakeRecursive(g_net_mtx, portMAX_DELAY); }
 static void net_unlock() { if (g_net_mtx) xSemaphoreGiveRecursive(g_net_mtx); }
 
-struct UploadJob { char bookId[32]; char uid[32]; int cidx; int pct; };
-static QueueHandle_t g_upload_q = nullptr;    // UploadJob，进度上传
+// v3.0: 进度上传已合入 g_net_hi_q (NetActor 高优指令队列)
 static QueueHandle_t g_prefetch_q = nullptr;  // PrefetchJob，预取下一章（带 bookId 校验防脏配对）
 static QueueHandle_t g_coverpf_q = nullptr;   // int（书架页号），预取相邻页封面
 static volatile unsigned long g_shelf_cover_new = 0; // 当前页有新封面缓存成功的时刻（后台置位，主循环防抖重绘）
@@ -841,26 +895,225 @@ static void apply_bg_shelf_if_ready() {
     }
 }
 
-static void prefetch5_worker(void*) {
+// ---------- v3.0 单所有权 Core 0 网络大管家 (NetActor) + 高/低双优指令队列 ----------
+// 架构铁律：开机后 Core 0 仅运行唯一网络线程 net_actor_worker，独占 WR(TLS/HTTP) 与后台联网；
+// 高优队列(g_net_hi_q: 手动刷书架 / 云端进度同步 / 进度上报)永远优先插队，每下完 1 章即检查让路！
+enum NetHiType : uint8_t { NET_HI_PULL_SYNC = 1, NET_HI_REFRESH_SHELF = 2, NET_HI_PUSH_PROGRESS = 3 };
+struct NetHiCmd {
+    NetHiType type;
+    char bookId[48];
+    char uid[32];
+    int cidx;
+    int pct;
+};
+static QueueHandle_t g_net_hi_q = nullptr;
+static SemaphoreHandle_t g_shelf_refresh_sem = nullptr;
+static volatile bool g_shelf_refresh_ok = false;
+static String g_shelf_refresh_err;
+
+// 云端同步状态（由 Core 0 NetActor 产出，Core 1 loop() 消费并绘制底部进度条）
+static volatile bool g_bg_sync_ready = false;
+static volatile int  g_bg_sync_pct = 0; // 0=空闲, 25=连WiFi, 65=查进度, 100=完成
+static int           g_bg_sync_drawn_pct = 0;
+static String g_bg_sync_book;
+static weread_api::CloudProgress g_bg_sync_cp;
+
+static bool net_actor_drain_hi(WifiLease& lease) {
+    if (!g_net_hi_q) return false;
+    bool did_any = false;
+    NetHiCmd cmd;
+    while (xQueueReceive(g_net_hi_q, &cmd, 0) == pdTRUE) {
+        did_any = true;
+        if (cmd.type == NET_HI_PULL_SYNC) {
+            String bid(cmd.bookId);
+            if (!bid.length()) continue;
+            g_bg_sync_running = true;
+            g_bg_sync_book = bid;
+            g_bg_sync_ready = false;
+            g_bg_sync_pct = 25;
+            bool ok = false;
+            weread_api::CloudProgress cp;
+            if (lease.acquire(3500)) {
+                g_bg_sync_pct = 65;
+                if (WR.hasValidCookie()) {
+                    net_lock();
+                    String err;
+                    ok = weread_api::getBookProgress(bid, cp, err);
+                    if (!ok) Serial.println("[NetActor] 拉取进度失败: " + err);
+                    net_unlock();
+                }
+                v2_rtc_sync_from_ntp();
+            }
+            if (ok) {
+                g_bg_sync_cp = cp;
+                g_bg_sync_pct = 100;
+                g_bg_sync_ready = true;
+            } else {
+                g_bg_sync_pct = 0;
+            }
+            g_bg_sync_running = false;
+        } else if (cmd.type == NET_HI_REFRESH_SHELF) {
+            bool ok = false;
+            String err;
+            if (lease.acquire(4500)) {
+                std::vector<BookEntry> fresh;
+                net_lock();
+                if (WR.hasValidCookie()) WR.tryRenew();
+                ok = weread_api::getBookshelf(fresh, err) && !fresh.empty();
+                net_unlock();
+                if (ok) {
+                    if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(500)) == pdTRUE) {
+                        g_pending_shelf = fresh;
+                        g_pending_shelf_ready = true;
+                        xSemaphoreGive(g_stat_mtx);
+                    }
+                    g_boot_shelf_synced = true;
+                    g_offline_mode = false;
+                    Serial.printf("[NetActor] 手动刷新书架成功，共 %d 本\n", (int)fresh.size());
+                } else {
+                    Serial.println("[NetActor] 手动刷新书架失败: " + err);
+                }
+            } else {
+                err = "WiFi 未连接";
+            }
+            g_shelf_refresh_ok = ok;
+            g_shelf_refresh_err = err;
+            if (g_shelf_refresh_sem) xSemaphoreGive(g_shelf_refresh_sem);
+        } else if (cmd.type == NET_HI_PUSH_PROGRESS) {
+            static unsigned long last_up = 0;
+            if (millis() - last_up < 10000) continue;
+            last_up = millis();
+            if (lease.acquire(3500)) {
+                net_lock();
+                String err;
+                if (weread_api::uploadProgress(cmd.bookId, cmd.uid, cmd.cidx, cmd.pct, err))
+                    Serial.printf("[NetActor] 异步进度已上传 %d%%\n", cmd.pct);
+                else
+                    Serial.println("[NetActor] 进度上传失败: " + err);
+                net_unlock();
+            }
+        }
+    }
+    return did_any;
+}
+
+static void net_actor_run_low_queues(WifiLease& lease) {
+    // 1. 下一章预取（优先于封面和整书）
+    PrefetchJob pf;
+    if (g_prefetch_q && xQueueReceive(g_prefetch_q, &pf, 0) == pdTRUE) {
+        if (lease.acquire(3500)) {
+            net_lock();
+            if (g_cur_book.bookId.length() && g_cur_book.bookId == pf.bookId &&
+                pf.next1 >= 1 && pf.next1 <= (int)g_chapters.size()) {
+                BookEntry b = g_cur_book;
+                ChapterEntry ch = g_chapters[pf.next1 - 1];
+                if (!blocks_cache_exists(b.bookId, ch.chapterUid)) {
+                    std::vector<ContentBlock> blocks;
+                    String err;
+                    if (!weread_api::getChapterBlocks(b.bookId, ch, blocks, err)) {
+                        delay(1500);
+                        weread_api::getChapterBlocks(b.bookId, ch, blocks, err);
+                    }
+                    if (!blocks.empty()) {
+                        blocks_cache_save(b.bookId, ch.chapterUid, blocks);
+                        if (!book_img_off(b.bookId))
+                            for (auto& blk : blocks) if (blk.is_image) resolve_img(blk.text);
+                    }
+                }
+            }
+            net_unlock();
+        }
+        return;
+    }
+    // 2. 书架封面预取（每张封面之间检查高优队列，随时让路！）
+    int cp_page;
+    if (g_coverpf_q && xQueueReceive(g_coverpf_q, &cp_page, 0) == pdTRUE) {
+        const int MAXJ = 3 * SHELF_PER_PAGE;
+        String jobs[3 * SHELF_PER_PAGE]; int job_page[3 * SHELF_PER_PAGE]; int nj = 0;
+        net_lock();
+        for (int pg = cp_page - 1; pg <= cp_page + 1; pg++) {
+            int start = pg * SHELF_PER_PAGE;
+            if (pg < 0 || start >= (int)g_shelf.size()) continue;
+            int end = min(start + SHELF_PER_PAGE, (int)g_shelf.size());
+            for (int i = start; i < end; i++) {
+                if (!g_shelf[i].cover.length()) continue;
+                if (img_render::cached(g_shelf[i].cover).length()) continue;
+                jobs[nj] = g_shelf[i].cover; job_page[nj] = pg; nj++;
+                if (nj >= MAXJ) break;
+            }
+        }
+        net_unlock();
+        bool new_for_current = false;
+        if (nj > 0 && lease.acquire(3500)) {
+            for (int j = 0; j < nj; j++) {
+                if (uxQueueMessagesWaiting(g_net_hi_q) > 0) { net_actor_drain_hi(lease); break; }
+                String cp = resolve_img(jobs[j]);
+                if (cp.length()) {
+                    img_render::ensure_thumb(cp);
+                    if (job_page[j] == g_shelf_page && g_screen == SCR_SHELF) new_for_current = true;
+                }
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
+        }
+        if (new_for_current) g_shelf_cover_new = millis();
+        return;
+    }
+    // 3. 当前章插图补下
+    int imgpre_ch;
+    if (g_imgpre_q && xQueueReceive(g_imgpre_q, &imgpre_ch, 0) == pdTRUE) {
+        if (lease.acquire(3500)) {
+            net_lock();
+            if (g_cur_book.bookId.length() && imgpre_ch == g_ch_idx) {
+                for (auto& blk : g_blocks) {
+                    if (!blk.is_image || img_render::cached(blk.text).length()) continue;
+                    resolve_img(blk.text);
+                }
+            }
+            net_unlock();
+        }
+    }
+}
+
+static void net_actor_worker(void*) {
     uint32_t last_seq = 0;
     bool need_retry = false;
     unsigned long next_retry_ms = 0;
     int wifi_fail_streak = 0; // v2.22: 户外无网退避计数（连续 3 次连不上 Wi-Fi 自动拉长至 10 分钟省电）
 
     for (;;) {
-        if (!g_boot_done || g_pf5_paused || (g_screen != SCR_READING && g_screen != SCR_SHELF)) {
-            vTaskDelay(pdMS_TO_TICKS(500));
+        if (!g_boot_done) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+        {
+            WifiLease lease;
+            // 最高优先级：永远第一时间清空高优队列（手动刷新书架 / 同步进度 / 进度上报）
+            if (g_net_hi_q && uxQueueMessagesWaiting(g_net_hi_q) > 0) {
+                net_actor_drain_hi(lease);
+                continue;
+            }
+            // 次优先级：下一章预取 / 封面 / 插图
+            if ((g_prefetch_q && uxQueueMessagesWaiting(g_prefetch_q) > 0) ||
+                (g_coverpf_q && uxQueueMessagesWaiting(g_coverpf_q) > 0) ||
+                (g_imgpre_q && uxQueueMessagesWaiting(g_imgpre_q) > 0)) {
+                net_actor_run_low_queues(lease);
+                continue;
+            }
+        }
+
+        if (g_pf5_paused || (g_screen != SCR_READING && g_screen != SCR_SHELF)) {
+            vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
         uint32_t cur_seq = g_pf5_seq;
         bool due = (!g_boot_shelf_synced) || (cur_seq != last_seq) || (need_retry && (long)(millis() - next_retry_ms) >= 0);
         if (!due) {
-            vTaskDelay(pdMS_TO_TICKS(500));
+            vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
-        // 低电量保护：未插充电线且电量 <20% 时暂缓整书后台缓存，30 秒后再检查
-        int batt = M5.Power.getBatteryLevel();
-        bool charging = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+        // v3.0 低电量保护：只读 Core 1 采样的原子缓存变量，绝不跨核碰 I2C 总线！
+        int batt = g_cached_batt;
+        bool charging = g_cached_charging;
         if (!charging && batt >= 0 && batt < 20) {
             need_retry = true;
             next_retry_ms = millis() + 30000UL;
@@ -1010,6 +1263,9 @@ static void prefetch5_worker(void*) {
             bool book_failed = false;
 
             for (int step = 0; step < total; step++) {
+                if (g_net_hi_q && uxQueueMessagesWaiting(g_net_hi_q) > 0) {
+                    net_actor_drain_hi(lease); // v3.0: 每章间优先响应高优指令（刷新/同步/上报）！
+                }
                 if (g_pf5_paused || g_pf5_seq != cur_seq || (g_screen != SCR_READING && g_screen != SCR_SHELF)) {
                     book_failed = true;
                     break;
@@ -1060,9 +1316,9 @@ static void prefetch5_worker(void*) {
                     book_failed = true;
                     break;
                 }
-                vTaskDelay(pdMS_TO_TICKS(80));
-                int bnow = M5.Power.getBatteryLevel();
-                bool chg = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+                vTaskDelay(pdMS_TO_TICKS(60));
+                int bnow = g_cached_batt;
+                bool chg = g_cached_charging;
                 if (!chg && bnow >= 0 && bnow < 20) {
                     Serial.println("[全书架同步] 电量低于 20%，暂停后台整书缓存");
                     any_fail = true;
@@ -1091,111 +1347,9 @@ static void prefetch5_worker(void*) {
     }
 }
 
-static void net_worker(void*) {
-    UploadJob uj;
-    PrefetchJob pf;
-    for (;;) {
-        if (!g_boot_done) { vTaskDelay(pdMS_TO_TICKS(300)); continue; } // v2.26: setup 未完成前禁止抢占网络/状态
-        // 章节预取优先（用户马上要看）；队列空时挂起等待（省电断网时直接跳过）
-        if (xQueueReceive(g_prefetch_q, &pf, pdMS_TO_TICKS(2000)) == pdTRUE) {
-            if (WiFi.status() != WL_CONNECTED) continue;
-            net_lock();
-            // 上下文仍有效才做（bookId 必须还是当前书，防"书=A、目录=B"脏配对）
-            if (g_cur_book.bookId.length() && g_cur_book.bookId == pf.bookId &&
-                pf.next1 >= 1 && pf.next1 <= (int)g_chapters.size()) {
-                BookEntry& b = g_cur_book;
-                ChapterEntry& ch = g_chapters[pf.next1 - 1];
-                if (!blocks_cache_exists(b.bookId, ch.chapterUid)) {
-                    Serial.printf("[预取] 《%s》%s 开始\n", b.title.c_str(), ch.title.c_str());
-                    std::vector<ContentBlock> blocks;
-                    String err;
-                    if (!weread_api::getChapterBlocks(b.bookId, ch, blocks, err)) {
-                        delay(2000); // 偶发连接失败重试一次（与主路径同款）
-                        weread_api::getChapterBlocks(b.bookId, ch, blocks, err);
-                    }
-                    if (!blocks.empty()) {
-                        blocks_cache_save(b.bookId, ch.chapterUid, blocks);
-                        int imgs = 0;
-                        if (!book_img_off(b.bookId)) // 插图关闭的书预取不下载图
-                            for (auto& blk : blocks) if (blk.is_image) { resolve_img(blk.text); imgs++; }
-                        Serial.printf("[预取] 完成 %d 块 %d 图\n", blocks.size(), imgs);
-                    } else {
-                        Serial.println("[预取] 失败: " + err);
-                    }
-                }
-            }
-            net_unlock();
-            delay(800); // 任务间节流：预取完成后歇一会再干下一个（防风控）
-            continue;
-        }
-        // 封面预取（相邻书架页，翻页时封面已在缓存）
-        int cp_page;
-        if (g_coverpf_q && xQueueReceive(g_coverpf_q, &cp_page, 0) == pdTRUE) {
-            // 先短持锁拷贝本批要下的封面 URL；下载期不持批量锁、封面间主动让出 CPU，
-            // 否则批量预取长占网络锁/CPU，用户点书/翻页会被卡住数秒
-            const int MAXJ = 3 * SHELF_PER_PAGE;
-            String jobs[3 * SHELF_PER_PAGE]; int job_page[3 * SHELF_PER_PAGE]; int nj = 0;
-            net_lock();
-            for (int pg = cp_page - 1; pg <= cp_page + 1; pg++) {
-                int start = pg * SHELF_PER_PAGE;
-                if (pg < 0 || start >= (int)g_shelf.size()) continue;
-                int end = min(start + SHELF_PER_PAGE, (int)g_shelf.size());
-                for (int i = start; i < end; i++) {
-                    if (!g_shelf[i].cover.length()) continue;
-                    if (img_render::cached(g_shelf[i].cover).length()) continue; // 已有缓存
-                    jobs[nj] = g_shelf[i].cover; job_page[nj] = pg; nj++;
-                    if (nj >= MAXJ) break;
-                }
-            }
-            net_unlock();
-            bool new_for_current = false;
-            for (int j = 0; j < nj; j++) {
-                String cp = resolve_img(jobs[j]); // 内部逐次加锁，可与主任务网络请求穿插
-                if (cp.length()) {
-                    img_render::ensure_thumb(cp); // 缩略图后台补齐（老缓存自愈，内有绘制锁）
-                    if (job_page[j] == g_shelf_page && g_screen == SCR_SHELF) new_for_current = true;
-                }
-                delay(400); // 让出 CPU：TLS 握手是 CPU 密集活，连着干会饿死主任务
-            }
-            // 整批结束才置位：避免下载活跃期反复整页重绘把主循环占满（翻页会卡）
-            if (new_for_current) g_shelf_cover_new = millis();
-            continue;
-        }
-        // 本章插图补下（开章不挡，后台补齐；仍是当前章才做）
-        int imgpre_ch;
-        if (g_imgpre_q && xQueueReceive(g_imgpre_q, &imgpre_ch, 0) == pdTRUE) {
-            net_lock();
-            if (g_cur_book.bookId.length() && imgpre_ch == g_ch_idx) {
-                int done = 0;
-                for (auto& blk : g_blocks) {
-                    if (!blk.is_image || img_render::cached(blk.text).length()) continue;
-                    resolve_img(blk.text); // 内部有锁（递归互斥）
-                    done++;
-                }
-                if (done) Serial.printf("[预取] 本章插图补下 %d 张\n", done);
-            }
-            net_unlock();
-            continue;
-        }
-        // 没有预取任务时处理上传（v2.26: 持有 WifiLease 防止后台任务中途断网）
-        if (g_upload_q && xQueueReceive(g_upload_q, &uj, 0) == pdTRUE) {
-            static unsigned long last_up = 0;
-            if (millis() - last_up < 30000) continue; // 上传节流 30s
-            last_up = millis();
-            WifiLease lease;
-            if (!lease.acquire(3500)) continue;
-            net_lock();
-            String err;
-            if (weread_api::uploadProgress(uj.bookId, uj.uid, uj.cidx, uj.pct, err))
-                Serial.printf("[进度] 已上传 %d%%\n", uj.pct);
-            else
-                Serial.println("[进度] 上传失败: " + err);
-            net_unlock();
-        }
-    }
-}
+// v3.0: net_worker 已合并入唯一 Core 0 网络大管家 net_actor_worker
 
-// 上传当前进度（非阻塞：入队给后台任务；force 跳过节流粗筛）
+// 上传当前进度（非阻塞：直接推入 NetActor 高优指令队列；force 跳过节流粗筛）
 static void maybe_upload_progress(bool force) {
     if (!g_cur_book.bookId.length() || g_ch_idx >= (int)g_chapters.size() || g_pages.empty()) return;
     if (!force) {
@@ -1203,17 +1357,18 @@ static void maybe_upload_progress(bool force) {
         if (millis() - last_enqueue < 30000) return; // 主侧节流粗筛
         last_enqueue = millis();
     }
-    if (!g_upload_q) return;
-    UploadJob uj;
+    if (!g_net_hi_q) return;
+    NetHiCmd cmd{};
+    cmd.type = NET_HI_PUSH_PROGRESS;
     BookEntry& b = g_cur_book;
     ChapterEntry& ch = g_chapters[g_ch_idx];
-    strlcpy(uj.bookId, b.bookId.c_str(), sizeof(uj.bookId));
-    strlcpy(uj.uid, ch.chapterUid.c_str(), sizeof(uj.uid));
-    uj.cidx = ch.chapterIdx;
-    uj.pct = (int)((long)(g_page + 1) * 100 / g_pages.size());
-    xQueueSend(g_upload_q, &uj, 0);
+    strlcpy(cmd.bookId, b.bookId.c_str(), sizeof(cmd.bookId));
+    strlcpy(cmd.uid, ch.chapterUid.c_str(), sizeof(cmd.uid));
+    cmd.cidx = ch.chapterIdx;
+    cmd.pct = (int)((long)(g_page + 1) * 100 / g_pages.size());
+    xQueueSend(g_net_hi_q, &cmd, 0);
     // 本地书架进度同步更新（显示用）
-    b.progress = uj.pct; b.progressChapterUid = ch.chapterUid;
+    b.progress = cmd.pct; b.progressChapterUid = ch.chapterUid;
     b.readUpdateTime = (uint32_t)time(nullptr);
 }
 
@@ -1280,8 +1435,7 @@ static void shelf_cache_save() {
         o["id"] = b.bookId; o["t"] = b.title; o["a"] = b.author;
         o["c"] = b.cover; o["f"] = b.format; o["p"] = b.progress;
     }
-    File f = SD.open("/weread/shelf_cache.json", "w");
-    if (f) { serializeJson(doc, f); f.close(); }
+    sd_atomic_write_json("/weread/shelf_cache.json", doc);
     Serial.printf("[缓存] 书架列表已保存（%d 本）\n", g_shelf.size());
 }
 
@@ -1366,12 +1520,8 @@ static void shelf_load_offline() {
 
 static void book_save_count_file(const String& bookId, int cnt, int total) {
     if (!storage_sd_ok() || !bookId.length() || cnt < 0) return;
-    File f = SD.open(book_cache_dir(bookId) + "/count.txt", "w");
-    if (f) {
-        if (total > 0) f.printf("%d/%d\n", cnt, total);
-        else f.println(cnt);
-        f.close();
-    }
+    String content = (total > 0) ? (String(cnt) + "/" + String(total) + "\n") : (String(cnt) + "\n");
+    sd_atomic_write_text(book_cache_dir(bookId) + "/count.txt", content);
 }
 
 static void book_bgdl_enable(const String& bookId) {
@@ -1481,17 +1631,27 @@ static void book_download_done_mark(const String& bookId, int total) {
 
 static void blocks_cache_save(const String& bookId, const String& chapterUid, const std::vector<ContentBlock>& blocks) {
     if (!storage_sd_ok() || blocks.empty()) return;
+    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
     SD.mkdir(SD_WEREAD_DIR);
     SD.mkdir(SD_CACHE_DIR);
-    bool existed = SD.exists(blocks_cache_path(bookId, chapterUid));
-    File f = SD.open(blocks_cache_path(bookId, chapterUid), "w");
-    if (!f) return;
-    f.println("B7");
-    for (auto& b : blocks) {
-        if (b.is_image) f.println("I " + b.text);
-        else { f.printf("T %d %d\n", (int)b.style, b.text.length()); f.print(b.text); f.println(); }
+    String path = blocks_cache_path(bookId, chapterUid);
+    String tmp = path + ".tmp";
+    bool existed = SD.exists(path.c_str());
+    File f = SD.open(tmp.c_str(), "w");
+    bool ok = false;
+    if (f) {
+        f.println("B7");
+        for (auto& b : blocks) {
+            if (b.is_image) f.println("I " + b.text);
+            else { f.printf("T %d %d\n", (int)b.style, b.text.length()); f.print(b.text); f.println(); }
+        }
+        f.flush();
+        f.close();
+        if (SD.exists(path.c_str())) SD.remove(path.c_str());
+        ok = SD.rename(tmp.c_str(), path.c_str());
     }
-    f.close();
+    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
+    if (!ok) return;
     if (!existed) {
         int new_cnt = -1, cur_tot = 0;
         if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -2250,63 +2410,14 @@ static void draw_sync_bottom_bar(int pct) {
     M5.Display.display(bx - 2, by - 2, bw + 4, bh + 4);
 }
 
-// v2.16 常驻独立 Core 0 同步线程（通过队列接收同步指令，杜绝反复建删线程的内存碎片，并通过 WifiLease 安全共享 Wi-Fi）
-static QueueHandle_t g_sync_q = nullptr;
-static volatile bool g_bg_sync_ready = false;
-static volatile int  g_bg_sync_pct = 0; // 0=空闲, 25=连WiFi, 65=查进度, 100=完成
-static int           g_bg_sync_drawn_pct = 0;
-static String g_bg_sync_book;
-static weread_api::CloudProgress g_bg_sync_cp;
-
-struct SyncReq { char bookId[48]; };
-
-static void sync_worker(void*) {
-    SyncReq req;
-    for (;;) {
-        if (xQueueReceive(g_sync_q, &req, portMAX_DELAY) != pdTRUE) continue;
-        while (!g_boot_done) vTaskDelay(pdMS_TO_TICKS(100)); // v2.26: 等 setup 完成再联网
-        String bid(req.bookId);
-        if (!bid.length()) continue;
-        g_bg_sync_running = true;
-        g_bg_sync_book = bid;
-        g_bg_sync_ready = false;
-        g_bg_sync_pct = 25;
-
-        bool ok = false;
-        weread_api::CloudProgress cp;
-        {
-            WifiLease lease;
-            if (lease.acquire(3500)) {
-                g_bg_sync_pct = 65;
-                if (WR.hasValidCookie()) {
-                    net_lock();
-                    String err;
-                    ok = weread_api::getBookProgress(bid, cp, err);
-                    if (!ok) Serial.println("[同步线程] 拉取失败: " + err);
-                    net_unlock();
-                }
-                v2_rtc_sync_from_ntp(); // 放在拉进度之后执行，绝不拖慢同步！
-            }
-            // lease 在此安全释放 Wi-Fi 引用计数（若后台5章缓存正在用网，绝不误断！）
-        }
-
-        if (ok) {
-            g_bg_sync_cp = cp;
-            g_bg_sync_pct = 100;
-            g_bg_sync_ready = true;
-        } else {
-            g_bg_sync_pct = 0;
-        }
-        g_bg_sync_running = false;
-    }
-}
-
+// v3.0: 云端进度同步已并入 Core 0 唯一网络大管家 NetActor 的高优指令队列 g_net_hi_q
 static void start_bg_pull_sync(const String& bookId) {
-    if (!bookId.length() || !g_sync_q) return;
+    if (!bookId.length() || !g_net_hi_q) return;
     if (WR.wifi_list.empty() && WR.wifi_ssid.isEmpty()) return;
-    SyncReq req;
-    strlcpy(req.bookId, bookId.c_str(), sizeof(req.bookId));
-    xQueueOverwrite(g_sync_q, &req);
+    NetHiCmd cmd{};
+    cmd.type = NET_HI_PULL_SYNC;
+    strlcpy(cmd.bookId, bookId.c_str(), sizeof(cmd.bookId));
+    xQueueSend(g_net_hi_q, &cmd, 0);
 }
 
 static void apply_bg_pull_sync_if_ready() {
@@ -3913,40 +4024,27 @@ static void handle_toc_touch(int x, int y) {
         render_toc(); // 重绘（关菜单或执行菜单项后）
         return;
     }
-    // 顶栏「刷新」胶囊 (x=180..258, y<64)：短连 WiFi 从手机微信读书拉取最新书架与新导入的 TXT
+    // 顶栏「刷新」胶囊 (x=180..258, y<64)：v3.0 走 NetActor 高优指令队列，UI 线程绝不直接碰 WR！
     if (y < 64 && x >= 180 && x <= 258) {
-        Serial.println("[书架] 用户点击刷新书架");
+        Serial.println("[书架] 用户点击刷新书架 → 投递 NetActor 高优指令");
         screen_msg("正在同步书架...", "拉取手机新导入的书籍");
-        bool prev_pause = g_pf5_paused;
-        g_pf5_paused = true; // v2.28: 暂停后台下载让路，立刻释放 net_lock()
-        {
-            WifiLease lease;
-            if (lease.acquire(4500)) {
-                String err;
-                net_lock(); // v2.28: WR.tryRenew() 必须在 net_lock() 内，杜绝与 Core 0 同时操作 WR 死锁！
-                if (WR.hasValidCookie()) WR.tryRenew();
-                std::vector<BookEntry> fresh;
-                bool ok = weread_api::getBookshelf(fresh, err) && !fresh.empty();
-                if (ok) {
-                    g_shelf = fresh;
-                    g_offline_mode = false;
-                }
-                net_unlock();
-                if (ok) {
-                    sort_shelf_recent();
-                    shelf_cache_save();
-                    g_boot_shelf_synced = true;
-                    Serial.printf("[书架] 刷新成功，共 %d 本\n", (int)g_shelf.size());
+        if (g_net_hi_q && g_shelf_refresh_sem) {
+            xSemaphoreTake(g_shelf_refresh_sem, 0); // 清空历史信号
+            NetHiCmd cmd{};
+            cmd.type = NET_HI_REFRESH_SHELF;
+            xQueueSend(g_net_hi_q, &cmd, pdMS_TO_TICKS(100));
+            if (xSemaphoreTake(g_shelf_refresh_sem, pdMS_TO_TICKS(15000)) == pdTRUE) {
+                if (g_shelf_refresh_ok) {
+                    apply_bg_shelf_if_ready();
                 } else {
-                    screen_msg("书架刷新失败", err, "已保留本地书架");
+                    screen_msg("书架刷新失败", g_shelf_refresh_err, "已保留本地书架");
                     delay(1200);
                 }
             } else {
-                screen_msg("WiFi 未连接", "无法刷新云端书架");
+                screen_msg("同步超时", "网络繁忙，请稍后重试");
                 delay(1000);
             }
         }
-        g_pf5_paused = prev_pause;
         show_shelf();
         return;
     }
@@ -3986,40 +4084,27 @@ static void handle_shelf_touch(int x, int y) {
         show_shelf(true); // 重绘（关菜单或执行菜单项后）
         return;
     }
-    // 顶栏「刷新」胶囊 (x=180..258, y<64)：短连 WiFi 从手机微信读书拉取最新书架与新导入的 TXT
+    // 顶栏「刷新」胶囊 (x=180..258, y<64)：v3.0 走 NetActor 高优指令队列，UI 线程绝不直接碰 WR！
     if (y < 64 && x >= 180 && x <= 258) {
-        Serial.println("[书架] 用户点击刷新书架");
+        Serial.println("[书架] 用户点击刷新书架 → 投递 NetActor 高优指令");
         screen_msg("正在同步书架...", "拉取手机新导入的书籍");
-        bool prev_pause = g_pf5_paused;
-        g_pf5_paused = true; // v2.28: 暂停后台下载让路，立刻释放 net_lock()
-        {
-            WifiLease lease;
-            if (lease.acquire(4500)) {
-                String err;
-                net_lock(); // v2.28: WR.tryRenew() 必须在 net_lock() 内，杜绝与 Core 0 同时操作 WR 死锁！
-                if (WR.hasValidCookie()) WR.tryRenew();
-                std::vector<BookEntry> fresh;
-                bool ok = weread_api::getBookshelf(fresh, err) && !fresh.empty();
-                if (ok) {
-                    g_shelf = fresh;
-                    g_offline_mode = false;
-                }
-                net_unlock();
-                if (ok) {
-                    sort_shelf_recent();
-                    shelf_cache_save();
-                    g_boot_shelf_synced = true;
-                    Serial.printf("[书架] 刷新成功，共 %d 本\n", (int)g_shelf.size());
+        if (g_net_hi_q && g_shelf_refresh_sem) {
+            xSemaphoreTake(g_shelf_refresh_sem, 0); // 清空历史信号
+            NetHiCmd cmd{};
+            cmd.type = NET_HI_REFRESH_SHELF;
+            xQueueSend(g_net_hi_q, &cmd, pdMS_TO_TICKS(100));
+            if (xSemaphoreTake(g_shelf_refresh_sem, pdMS_TO_TICKS(15000)) == pdTRUE) {
+                if (g_shelf_refresh_ok) {
+                    apply_bg_shelf_if_ready();
                 } else {
-                    screen_msg("书架刷新失败", err, "已保留本地书架");
+                    screen_msg("书架刷新失败", g_shelf_refresh_err, "已保留本地书架");
                     delay(1200);
                 }
             } else {
-                screen_msg("WiFi 未连接", "无法刷新云端书架");
+                screen_msg("同步超时", "网络繁忙，请稍后重试");
                 delay(1000);
             }
         }
-        g_pf5_paused = prev_pause;
         show_shelf();
         return;
     }
@@ -4402,14 +4487,15 @@ void setup() {
     g_wifi_mtx = xSemaphoreCreateMutex();
     g_net_mtx = xSemaphoreCreateRecursiveMutex();
     g_stat_mtx = xSemaphoreCreateMutex();
-    g_upload_q = xQueueCreate(4, sizeof(UploadJob));
+    g_sd_mtx = xSemaphoreCreateRecursiveMutex();
+    g_net_hi_q = xQueueCreate(8, sizeof(NetHiCmd));
+    g_shelf_refresh_sem = xSemaphoreCreateBinary();
     g_prefetch_q = xQueueCreate(1, sizeof(PrefetchJob));
     g_coverpf_q = xQueueCreate(1, sizeof(int));
     g_imgpre_q = xQueueCreate(1, sizeof(int));
-    g_sync_q = xQueueCreate(1, sizeof(SyncReq));
-    xTaskCreatePinnedToCore(net_worker, "netjob", 12288, NULL, 1, NULL, 0);
-    xTaskCreatePinnedToCore(sync_worker, "syncjob", 10240, NULL, 1, NULL, 0);
-    xTaskCreatePinnedToCore(prefetch5_worker, "pf5", 12288, NULL, 1, NULL, 0);
+    // v3.0: Core 0 只保留唯一网络大管家 net_actor_worker（省 18KB SRAM，物理消灭多线程抢 WR/WiFi！）
+    xTaskCreatePinnedToCore(net_actor_worker, "netactor", 16384, NULL, 1, NULL, 0);
+    v3_sample_power_if_due(true); // 开机先在 Core 1 采样一次电量/充电状态供 Core 0 只读缓存
 
     // 探测 SD 卡；配置/缓存/字体都依赖它（storage 层配置优先 SD，缺失回退 SPIFFS）
     // PaperS3 SD 用 SPI 模式：CS=47, SCK=39, MOSI=38, MISO=40
@@ -4575,9 +4661,11 @@ void setup() {
 }
 
 void loop() {
+    // v3.0: Core 1 单核定时采样 I2C 电源状态缓存（每 5s 一次，彻底消灭 Core 0 跨核碰 I2C！）
+    v3_sample_power_if_due();
     // v2.3: 后台同步结果到位后，无感跟进手机最新进度并关闭 Wi-Fi 省电
     apply_bg_pull_sync_if_ready();
-    // v2.25: 后台书架刷新到位后，主线程安全合入 g_shelf
+    // v2.25: 后台书架刷新/缓存章数统计到位后，主线程安全合入 g_shelf
     apply_bg_shelf_if_ready();
 
     // v2.19: 右下角时间每跳 1 分钟自动局部刷新（绝不闪动正文）
