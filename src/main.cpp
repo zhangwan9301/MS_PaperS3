@@ -428,17 +428,19 @@ static void draw_v2_book_placeholder(M5Canvas& dst, int x, int y, int w, int h, 
     }
 }
 
+static int v3_get_filtered_battery();
+
 // 精致状态栏（支持任意画布 & 深色模式）：蓝牙微标 + Wi-Fi + 电量数字 + 圆角电池（v2.20 深炭灰柔和对比）
 static int draw_status_icons_to(M5Canvas& dst, int y = 14, bool dark = false) {
     uint16_t col = dark ? gray565(195) : gray565(68);
     uint8_t fg_g = dark ? 195 : 68;
     uint8_t bg_g = dark ? 0 : 255;
 
-    // 电池图标
+    // 电池图标（v3.3: 使用中值+EMA+单调防回弹滤波后的稳定电量，彻底告别 79%↔77% 乱飘！）
     int bx = SCREEN_W - 60, by = y + 6;
     dst.drawRoundRect(bx, by, 34, 18, 3, col);
     dst.fillRect(bx + 34, by + 5, 3, 8, col);
-    int pct = M5.Power.getBatteryLevel();
+    int pct = v3_get_filtered_battery();
     if (pct < 0) pct = 0;
     int fill_w = max(2, 28 * pct / 100);
     dst.fillRect(bx + 3, by + 3, fill_w, 12, col);
@@ -659,18 +661,98 @@ static void layout_apply() {
     g_page = constrain(g_page, 0, (int)g_pages.size() - 1);
 }
 
-// ---------- v3.0 单核 I2C 电源缓存 + SD 原子写工具（彻底消灭跨核抢 I2C 与半截损坏文件） ----------
-static volatile int  g_cached_batt = 80;
+// ---------- v3.3 手机级电池电量滤波算法（7点中值去毛刺 + EMA滑动平均 + 充放电单调限速防回弹） ----------
+// 原理：PaperS3 靠 ADC 测锂电池电压，墨水屏刷新/Wi-Fi 发射瞬间压降 30~50mV 会让原始电量乱跳 2~3%。
+// 算法：1) 7点滑动中值滤波滤除瞬时压降毛刺；2) EMA(alpha=0.15)平滑；
+//       3) 未充电时严格单调递减（绝不回弹，每 20s 最多降 1%，需低于显示值 0.7% 迟滞阈值）；
+//          充电时严格单调递增（每 15s 最多升 1%）。Core 1 单核采样，Core 0 只读缓存防 I2C 争抢。
+static volatile int  g_cached_batt = -1;
 static volatile bool g_cached_charging = false;
 static SemaphoreHandle_t g_sd_mtx = nullptr;
 
 static void v3_sample_power_if_due(bool force = false) {
     static unsigned long last_ms = 0;
-    if (!force && millis() - last_ms < 5000) return;
+    static unsigned long last_step_ms = 0;
+    static int   win[7] = {0};
+    static int   win_n = 0;
+    static int   win_idx = 0;
+    static float ema = -1.0f;
+    static bool  inited = false;
+    static bool  prev_chg = false;
+
+    if (!force && inited && millis() - last_ms < 5000) return;
     last_ms = millis();
-    int b = M5.Power.getBatteryLevel();
-    if (b >= 0) g_cached_batt = b;
-    g_cached_charging = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+
+    bool chg = (M5.Power.isCharging() == m5::Power_Class::is_charging_t::is_charging);
+    g_cached_charging = chg;
+
+    if (!inited) {
+        // 开机连续采 5 次取中值，避开开机浪涌初始化
+        int boot_s[5]; int bn = 0;
+        for (int i = 0; i < 5; i++) {
+            int b = M5.Power.getBatteryLevel();
+            if (b >= 0 && b <= 100) boot_s[bn++] = b;
+            delay(8);
+        }
+        int init_b = 80;
+        if (bn > 0) {
+            std::sort(boot_s, boot_s + bn);
+            init_b = boot_s[bn / 2];
+        }
+        for (int i = 0; i < 7; i++) win[i] = init_b;
+        win_n = 7; win_idx = 0;
+        ema = (float)init_b;
+        g_cached_batt = init_b;
+        prev_chg = chg;
+        last_step_ms = millis();
+        inited = true;
+        return;
+    }
+
+    int raw = M5.Power.getBatteryLevel();
+    if (raw < 0 || raw > 100) return;
+
+    // 1) 7 点滑动窗口中值滤波
+    win[win_idx] = raw;
+    win_idx = (win_idx + 1) % 7;
+    if (win_n < 7) win_n++;
+    int tmp[7];
+    for (int i = 0; i < win_n; i++) tmp[i] = win[i];
+    std::sort(tmp, tmp + win_n);
+    int med = tmp[win_n / 2];
+
+    // 2) EMA 平滑
+    ema = ema * 0.85f + (float)med * 0.15f;
+
+    // 充放电状态切换时，重置步进计时器
+    if (chg != prev_chg) {
+        prev_chg = chg;
+        last_step_ms = millis();
+    }
+
+    // 3) 非对称单调防抖 + 限速步进
+    int disp = g_cached_batt;
+    if (disp < 0) disp = med;
+    unsigned long now = millis();
+    if (!chg) {
+        // 放电模式：只允许向下步进，绝不回弹（迟滞 0.7%，每 20s 最多降 1%）
+        if (ema <= (float)disp - 0.7f && (now - last_step_ms >= 20000UL)) {
+            disp = max(0, disp - 1);
+            last_step_ms = now;
+        }
+    } else {
+        // 充电模式：只允许向上步进（迟滞 0.7%，每 15s 最多升 1%）
+        if (ema >= (float)disp + 0.7f && (now - last_step_ms >= 15000UL)) {
+            disp = min(100, disp + 1);
+            last_step_ms = now;
+        }
+    }
+    g_cached_batt = disp;
+}
+
+static int v3_get_filtered_battery() {
+    if (g_cached_batt < 0) v3_sample_power_if_due(true);
+    return max(0, (int)g_cached_batt);
 }
 
 static bool sd_atomic_write_json(const String& path, const JsonDocument& doc) {
