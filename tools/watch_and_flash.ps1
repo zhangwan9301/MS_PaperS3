@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     轮询监控 GitHub Actions (weread-v2) 编译状态，编译成功后自动拉取最新固件到 firmware/ 并自动烧录到 PaperS3。
 .EXAMPLE
