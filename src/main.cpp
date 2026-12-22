@@ -1067,8 +1067,10 @@ static bool net_actor_drain_hi(WifiLease& lease) {
             }
             g_bg_sync_pct = 25;
             bool ok = false;
+            bool wifi_ok = false;
             weread_api::CloudProgress cp;
             if (lease.acquire(3500)) {
+                wifi_ok = true;
                 g_bg_sync_pct = 65;
                 if (WR.hasValidCookie()) {
                     net_lock();
@@ -1077,7 +1079,6 @@ static bool net_actor_drain_hi(WifiLease& lease) {
                     if (!ok) Serial.println("[NetActor] 拉取进度失败: " + err);
                     net_unlock();
                 }
-                v2_rtc_sync_from_ntp();
             }
             if (ok) {
                 if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
@@ -1090,6 +1091,8 @@ static bool net_actor_drain_hi(WifiLease& lease) {
             } else {
                 g_bg_sync_pct = 0;
             }
+            // v3.18: NTP 校时移到提交同步结果与 100% 之后执行，避免 NTP 超时卡住进度条在 65% 停顿 2~3 秒！
+            if (wifi_ok) v2_rtc_sync_from_ntp();
             g_bg_sync_running = false;
         } else if (cmd.type == NET_HI_REFRESH_SHELF) {
             bool ok = false;
@@ -3173,6 +3176,12 @@ static void apply_bg_pull_sync_if_ready() {
             g_local_prog_ts = max(cp.updateTime, (long)time(nullptr));
             g_last_progsave_ms = 0;
             progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
+            // v3.18: 跳页重绘后补完 100% 进度条收尾并恢复 3px 底栏，保持视觉反馈一致
+            if (g_screen == SCR_READING && !g_reader_menu_open) {
+                draw_sync_bottom_bar(100);
+                delay(250);
+                draw_sync_bottom_bar(0);
+            }
         } else {
             if (local_wins) {
                 Serial.printf("[同步线程] 本地更新/领先 (本地 ch=%d page=%d off=%d ts=%ld -> 云端 ch=%d off=%d ts=%ld)，异步精准推送至手机\n",
