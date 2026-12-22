@@ -876,9 +876,12 @@ static void progress_flush_if_dirty(bool force = false) {
     g_last_progsave_ms = 0; // 允许落盘
     progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
 }
-static SemaphoreHandle_t g_net_mtx = nullptr; // 网络/共享资源互斥（递归锁）
-static void net_lock()   { if (g_net_mtx) xSemaphoreTakeRecursive(g_net_mtx, portMAX_DELAY); }
-static void net_unlock() { if (g_net_mtx) xSemaphoreGiveRecursive(g_net_mtx); }
+static SemaphoreHandle_t g_net_mtx = nullptr;  // 仅保护网络 TLS/HTTP 会话 WR（长周期 I/O 锁）
+static SemaphoreHandle_t g_data_mtx = nullptr; // v3.17: 叶锁，仅保护 g_shelf/g_chapters/g_cur_book 内存快照（持有 <1ms，内部绝不碰网络/SD锁）
+static void net_lock()    { if (g_net_mtx) xSemaphoreTakeRecursive(g_net_mtx, portMAX_DELAY); }
+static void net_unlock()  { if (g_net_mtx) xSemaphoreGiveRecursive(g_net_mtx); }
+static void data_lock()   { if (g_data_mtx) xSemaphoreTakeRecursive(g_data_mtx, portMAX_DELAY); }
+static void data_unlock() { if (g_data_mtx) xSemaphoreGiveRecursive(g_data_mtx); }
 
 // v3.0: 进度上传已合入 g_net_hi_q (NetActor 高优指令队列)
 static QueueHandle_t g_prefetch_q = nullptr;  // PrefetchJob，预取下一章（带 bookId 校验防脏配对）
@@ -996,8 +999,10 @@ static void apply_bg_shelf_if_ready(bool redraw = true) {
             xSemaphoreGive(g_stat_mtx);
         }
         if (!fresh.empty()) {
-            g_shelf = fresh;
+            data_lock();
+            g_shelf.swap(fresh);
             sort_shelf_recent();
+            data_unlock();
             shelf_cache_save();
             Serial.printf("[后台书架] 主线程已安全合入 %d 本书\n", (int)g_shelf.size());
             if (redraw && g_screen == SCR_SHELF && !g_popup_menu_open) {
@@ -1143,25 +1148,29 @@ static void net_actor_run_low_queues(WifiLease& lease) {
     // 1. 下一章预取（优先于封面和整书）
     PrefetchJob pf;
     if (g_prefetch_q && xQueueReceive(g_prefetch_q, &pf, 0) == pdTRUE) {
-        if (lease.acquire(3500)) {
+        BookEntry b;
+        ChapterEntry ch;
+        bool valid = false;
+        data_lock();
+        if (g_cur_book.bookId.length() && g_cur_book.bookId == pf.bookId &&
+            pf.next1 >= 1 && pf.next1 <= (int)g_chapters.size()) {
+            b = g_cur_book;
+            ch = g_chapters[pf.next1 - 1];
+            valid = true;
+        }
+        data_unlock();
+        if (valid && !blocks_cache_exists(b.bookId, ch.chapterUid) && lease.acquire(3500)) {
             net_lock();
-            if (g_cur_book.bookId.length() && g_cur_book.bookId == pf.bookId &&
-                pf.next1 >= 1 && pf.next1 <= (int)g_chapters.size()) {
-                BookEntry b = g_cur_book;
-                ChapterEntry ch = g_chapters[pf.next1 - 1];
-                if (!blocks_cache_exists(b.bookId, ch.chapterUid)) {
-                    std::vector<ContentBlock> blocks;
-                    String err;
-                    if (!weread_api::getChapterBlocks(b.bookId, ch, blocks, err)) {
-                        delay(1500);
-                        weread_api::getChapterBlocks(b.bookId, ch, blocks, err);
-                    }
-                    if (!blocks.empty()) {
-                        blocks_cache_save(b.bookId, ch.chapterUid, blocks);
-                        if (!book_img_off(b.bookId))
-                            for (auto& blk : blocks) if (blk.is_image) resolve_img(blk.text);
-                    }
-                }
+            std::vector<ContentBlock> blocks;
+            String err;
+            if (!weread_api::getChapterBlocks(b.bookId, ch, blocks, err)) {
+                delay(1500);
+                weread_api::getChapterBlocks(b.bookId, ch, blocks, err);
+            }
+            if (!blocks.empty()) {
+                blocks_cache_save(b.bookId, ch.chapterUid, blocks);
+                if (!book_img_off(b.bookId))
+                    for (auto& blk : blocks) if (blk.is_image) resolve_img(blk.text);
             }
             net_unlock();
         }
@@ -1172,19 +1181,26 @@ static void net_actor_run_low_queues(WifiLease& lease) {
     if (g_coverpf_q && xQueueReceive(g_coverpf_q, &cp_page, 0) == pdTRUE) {
         const int MAXJ = 3 * SHELF_PER_PAGE;
         String jobs[3 * SHELF_PER_PAGE]; int job_page[3 * SHELF_PER_PAGE]; int nj = 0;
-        net_lock();
+        data_lock();
         for (int pg = cp_page - 1; pg <= cp_page + 1; pg++) {
             int start = pg * SHELF_PER_PAGE;
             if (pg < 0 || start >= (int)g_shelf.size()) continue;
             int end = min(start + SHELF_PER_PAGE, (int)g_shelf.size());
             for (int i = start; i < end; i++) {
                 if (!g_shelf[i].cover.length()) continue;
-                if (img_render::cached(g_shelf[i].cover).length()) continue;
                 jobs[nj] = g_shelf[i].cover; job_page[nj] = pg; nj++;
                 if (nj >= MAXJ) break;
             }
         }
-        net_unlock();
+        data_unlock();
+        // 锁外过滤已缓存封面，确保 data_lock() 绝不触碰 SD/IO
+        int filt = 0;
+        for (int j = 0; j < nj; j++) {
+            if (img_render::cached(jobs[j]).length()) continue;
+            if (filt != j) { jobs[filt] = jobs[j]; job_page[filt] = job_page[j]; }
+            filt++;
+        }
+        nj = filt;
         bool new_for_current = false;
         if (nj > 0 && lease.acquire(3500)) {
             for (int j = 0; j < nj; j++) {
@@ -1256,11 +1272,11 @@ static void net_actor_worker(void*) {
         // v3.1: 不论是否连网/电量如何，先把书架上缺 count.txt 的书做一次 0.3s 纯本地统计并刷新书架显示！
         {
             std::vector<String> ids;
-            net_lock();
+            data_lock();
             for (size_t i = 0; i < g_shelf.size(); i++) {
                 if (g_shelf[i].bookId.length()) ids.push_back(String(g_shelf[i].bookId.c_str()));
             }
-            net_unlock();
+            data_unlock();
             bool any_newly_scanned = false;
             for (size_t i = 0; i < ids.size(); i++) {
                 bool need_sc = true;
@@ -1322,7 +1338,7 @@ static void net_actor_worker(void*) {
         // 1. 收集待缓存书单（先极短锁快照书 ID，SD 目录扫描完全放在锁外执行，绝不卡主线程和网络锁！）
         struct BookPlan { String bookId; String title; int start_ch; bool is_active; };
         std::vector<BookPlan> candidates;
-        net_lock();
+        data_lock();
         if (active_bid.length() && g_cur_book.bookId == active_bid) {
             candidates.push_back(BookPlan{ active_bid, String(g_cur_book.title.c_str()), max(0, base_ch), true });
         }
@@ -1331,7 +1347,7 @@ static void net_actor_worker(void*) {
             if (!sbid.length() || sbid == active_bid) continue;
             candidates.push_back(BookPlan{ sbid, String(g_shelf[i].title.c_str()), 0, false });
         }
-        net_unlock();
+        data_unlock();
 
         std::vector<BookPlan> plans;
         for (size_t i = 0; i < candidates.size(); i++) {
@@ -1359,9 +1375,9 @@ static void net_actor_worker(void*) {
             std::vector<ChapterEntry> chs;
             String fmt;
             if (bp.is_active) {
-                net_lock();
+                data_lock();
                 if (g_cur_book.bookId == bp.bookId) chs = g_chapters;
-                net_unlock();
+                data_unlock();
             } else {
                 if (!toc_cache_load(bp.bookId, chs, fmt)) {
                     if (!lease.acquire(3500)) { any_fail = true; break; }
@@ -2496,17 +2512,25 @@ static bool fetch_toc(const String& bookId, String& err) {
         Serial.printf("[目录] 缓存命中 %s %d 章\n", bookId.c_str(), g_chapters.size());
         return true;
     }
+    data_lock();
     g_chapters.clear(); // 先清掉别的书的目录：否则网络失败时会把错目录存进新书的缓存（脏配对污染源！）
     g_chapters_book_id = "";
+    data_unlock();
     // 偶发连接失败（sock<0）最多试 3 次，退避 1.5s/3s
-    for (int attempt = 0; attempt < 3 && g_chapters.empty(); attempt++) {
+    std::vector<ChapterEntry> fresh_chs;
+    String fresh_fmt;
+    for (int attempt = 0; attempt < 3 && fresh_chs.empty(); attempt++) {
         if (attempt) delay(1500 * attempt);
         net_lock();
-        weread_api::getChapterInfos(bookId, g_chapters, g_format, err);
+        weread_api::getChapterInfos(bookId, fresh_chs, fresh_fmt, err);
         net_unlock();
     }
-    if (g_chapters.empty()) return false;
+    if (fresh_chs.empty()) return false;
+    data_lock();
+    g_chapters.swap(fresh_chs);
+    g_format = fresh_fmt;
     g_chapters_book_id = bookId;
+    data_unlock();
     toc_cache_save(bookId, g_chapters, g_format);
     return true;
 }
@@ -2834,20 +2858,29 @@ static int find_cloud_chapter_idx(const weread_api::CloudProgress& cp) {
     }
     if (first_auto >= 0) {
         if (last_auto_by_off >= 0) return last_auto_by_off;
-        // 云端 chapterOffset 为 0 时，尝试用 summary 在拆出的子章缓存中精确定位
+        // 云端 chapterOffset 为 0 时，从当前章向两侧交替扩展最多扫 30 个子章（绝不在主线程全盘扫 2000 个 SD 文件！）
         String clean_sm = strip_ws_for_match(cp.summary);
         if (clean_sm.length() >= 9 && g_cur_book.bookId.length()) {
             int kl = min((int)clean_sm.length(), 18);
             while (kl < (int)clean_sm.length() && ((uint8_t)clean_sm[kl] & 0xC0) == 0x80) kl++;
             String key = clean_sm.substring(0, kl);
-            for (int i = first_auto; i < (int)g_chapters.size(); i++) {
-                if (!g_chapters[i].cloudUid.length()) continue;
-                if (cp.chapterUid.length() && g_chapters[i].cloudUid != cp.chapterUid) continue;
-                std::vector<ContentBlock> tmp_blks;
-                if (!blocks_cache_load(g_cur_book.bookId, g_chapters[i].chapterUid, tmp_blks)) continue;
-                for (const auto& blk : tmp_blks) {
-                    if (blk.is_image) continue;
-                    if (strip_ws_for_match(blk.text).indexOf(key) >= 0) return i;
+            int total_ch = (int)g_chapters.size();
+            int center = constrain(g_ch_idx, first_auto, total_ch - 1);
+            int scanned = 0;
+            for (int delta = 0; delta < total_ch && scanned < 30; delta++) {
+                const int cands[2] = { center + delta, center - delta };
+                for (int s = 0; s < (delta == 0 ? 1 : 2) && scanned < 30; s++) {
+                    int i = cands[s];
+                    if (i < first_auto || i >= total_ch) continue;
+                    if (!g_chapters[i].cloudUid.length()) continue;
+                    if (cp.chapterUid.length() && g_chapters[i].cloudUid != cp.chapterUid) continue;
+                    scanned++;
+                    std::vector<ContentBlock> tmp_blks;
+                    if (!blocks_cache_load(g_cur_book.bookId, g_chapters[i].chapterUid, tmp_blks)) continue;
+                    for (const auto& blk : tmp_blks) {
+                        if (blk.is_image) continue;
+                        if (strip_ws_for_match(blk.text).indexOf(key) >= 0) return i;
+                    }
                 }
             }
         }
@@ -2972,33 +3005,42 @@ static int find_page_for_chapter_offset(int target_off, const String& summary, b
         }
         add_key(utf8_slice_at(clean_sm, 0, min(sm_len, 12)));
 
+        // v3.17: 单遍扫描整章每页并同时匹配全部滑窗候选（相比 5 遍扫描耗时直降 80%，超大单章同步瞬间无感！）
         int npages = (int)g_pages.size();
-        for (const auto& key : keys) {
-            int best_p = -1;
-            int best_dist = 0x7fffffff;
-            String cur_clean = strip_ws_for_match(get_page_text_slice(0));
-            for (int p = 0; p < npages; p++) {
-                String nxt_clean = (p + 1 < npages) ? strip_ws_for_match(get_page_text_slice(p + 1)) : "";
-                String win = cur_clean;
-                if (nxt_clean.length()) {
-                    win += utf8_slice_at(nxt_clean, 0, min((int)nxt_clean.length(), 160));
-                }
-                int hit = win.indexOf(key);
-                if (hit >= 0 && hit < (int)cur_clean.length()) {
+        int nkeys = (int)keys.size();
+        std::vector<int> best_p(nkeys, -1);
+        std::vector<int> best_dist(nkeys, 0x7fffffff);
+        String cur_clean = strip_ws_for_match(get_page_text_slice(0));
+        for (int p = 0; p < npages; p++) {
+            String nxt_clean = (p + 1 < npages) ? strip_ws_for_match(get_page_text_slice(p + 1)) : "";
+            String win = cur_clean;
+            if (nxt_clean.length()) {
+                win += utf8_slice_at(nxt_clean, 0, min((int)nxt_clean.length(), 160));
+            }
+            int cur_len = (int)cur_clean.length();
+            int page_off = -1;
+            for (int k = 0; k < nkeys; k++) {
+                if (best_p[k] >= 0 && target_off <= 0) continue; // 无偏移参考时已命中首处则跳过
+                int hit = win.indexOf(keys[k]);
+                if (hit >= 0 && hit < cur_len) {
                     if (target_off > 0) {
-                        int dist = abs(calc_page_chapter_offset(p) - target_off);
-                        if (best_p < 0 || dist < best_dist) { best_p = p; best_dist = dist; }
+                        if (page_off < 0) page_off = calc_page_chapter_offset(p);
+                        int dist = abs(page_off - target_off);
+                        if (best_p[k] < 0 || dist < best_dist[k]) { best_p[k] = p; best_dist[k] = dist; }
                     } else {
-                        best_p = p;
-                        break;
+                        best_p[k] = p;
                     }
                 }
-                cur_clean = std::move(nxt_clean);
             }
-            if (best_p >= 0) {
+            if (best_p[0] >= 0 && target_off <= 0) break; // 最强滑窗已命中且无需比对距离，提前结束
+            cur_clean = std::move(nxt_clean);
+        }
+        for (int k = 0; k < nkeys; k++) {
+            if (best_p[k] >= 0) {
                 if (matched_by_summary) *matched_by_summary = true;
-                Serial.printf("[同步] 摘要跨页精确命中第 %d/%d 页 (keyLen=%d)\n", best_p + 1, npages, (int)key.length());
-                return best_p;
+                Serial.printf("[同步] 摘要跨页精确命中第 %d/%d 页 (keyIdx=%d keyLen=%d)\n",
+                              best_p[k] + 1, npages, k, (int)keys[k].length());
+                return best_p[k];
             }
         }
     }
@@ -5042,10 +5084,15 @@ static void handle_font_touch(int x, int y) {
 static void shelf_relogin() {
     if (do_qr_login()) {
         String err;
-        net_lock(); // g_shelf 重写与后台任务读取互斥
-        g_shelf.clear();
-        bool ok = weread_api::getBookshelf(g_shelf, err) && !g_shelf.empty();
+        std::vector<BookEntry> fresh_shelf;
+        net_lock();
+        bool ok = weread_api::getBookshelf(fresh_shelf, err) && !fresh_shelf.empty();
         net_unlock();
+        if (ok) {
+            data_lock();
+            g_shelf.swap(fresh_shelf);
+            data_unlock();
+        }
         if (ok) {
             Serial.printf("[书架] %d 本\n", g_shelf.size());
             sort_shelf_recent();
@@ -5170,6 +5217,7 @@ void setup() {
     // 后台网络任务（Core 0：Wi-Fi 临界资源引用计数锁 + 独立同步线程 + 独立 5 章预缓存线程）
     g_wifi_mtx = xSemaphoreCreateMutex();
     g_net_mtx = xSemaphoreCreateRecursiveMutex();
+    g_data_mtx = xSemaphoreCreateRecursiveMutex();
     g_stat_mtx = xSemaphoreCreateMutex();
     g_net_hi_q = xQueueCreate(8, sizeof(NetHiCmd));
     g_shelf_refresh_sem = xSemaphoreCreateBinary();
