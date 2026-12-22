@@ -8,5 +8,6 @@ weread_login_qr.png
 ref/
 
 fonts/
+firmware/
 *.bin
 

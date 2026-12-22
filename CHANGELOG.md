@@ -6,6 +6,9 @@
 
 **架构 P1 优化：拆分内存快照叶锁降低锁竞争 + 2000 章同步边界极致提速**
 
+- **新增云端编译监控与自动烧录脚本**（`tools/watch_and_flash.ps1`）
+  - 支持定时轮询 GitHub Actions（默认 30 秒间隔）、编译成功后自动拉取 `papers3-weread-v2-full.bin` 到 `firmware/` 并自动检测 PaperS3 USB 串口调用 `esptool.py` 一键烧录到 `0x0`。
+
 - **拆分 `g_data_mtx`（内存叶锁）与 `g_net_mtx`（网络 I/O 锁）**（`src/main.cpp`）
   - 封面预取、后台缓存计划、本地章数统计、`g_chapters`/`g_shelf` 读写快照全部改持超短叶锁 `data_lock()`（<1ms，内部永不碰网络或 SD 锁），不再与 20~40s 的长周期 HTTP 传输争抢同一把 `g_net_mtx`，显著降低跨核锁竞争与优先级反转。
   - `fetch_toc()`、开机书架拉取与 `apply_bg_shelf_if_ready()` 均改为先在锁外构造临时容器，再极短持 `data_lock()` 原子 `swap`。
