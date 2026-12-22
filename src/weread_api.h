@@ -66,6 +66,9 @@ struct ChapterEntry {
     int wordCount = 0;
     bool paid = false;
     PsString tar;       // 本章资源 tar 包 URL（chapterInfos 的 tar 字段，插图等资源；可能为空）
+    PsString cloudUid;  // 自动拆章 TXT 对应的原始云端 chapterUid（非拆章为空）
+    int cloudIdx = 0;   // 自动拆章 TXT 对应的原始云端 chapterIdx
+    int cloudBaseOff = 0; // 自动拆章 TXT 本子章在原始云端大章内的起始 Unicode 字符偏移
 };
 
 // 书籍详情（weread.qq.com/web/book/info 实测：i.weread/book/info 需签名返回 401）

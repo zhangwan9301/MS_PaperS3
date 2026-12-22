@@ -802,6 +802,8 @@ static bool sd_atomic_write_text(const String& path, const String& content) {
 }
 
 // ---------- 阅读进度：本地（SD /weread/progress.json）+ 云端上传 ----------
+static long g_local_prog_ts = 0; // 当前书本地最后阅读时间戳（unix 秒，供双向同步裁决）
+
 static void progress_save_local(const String& bookId, int ch_idx, int page) {
     if (!storage_sd_ok()) return;
     if (millis() - g_last_progsave_ms < 3000) return; // 翻页节流 3s
@@ -813,6 +815,11 @@ static void progress_save_local(const String& bookId, int ch_idx, int page) {
     if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
     JsonObject o = doc[bookId].to<JsonObject>();
     o["c"] = ch_idx; o["p"] = page;
+    long now_ts = (long)time(nullptr);
+    if (now_ts > 1700000000L) {
+        o["ts"] = now_ts;
+        if (g_cur_book.bookId == bookId) g_local_prog_ts = now_ts;
+    }
     // v0.3.0：加存书名（离线书架兜底用，避免"未知书名"）
     if (g_cur_book.bookId == bookId && g_cur_book.title.length()) o["t"] = g_cur_book.title;
     sd_atomic_write_json("/weread/progress.json", doc);
@@ -822,14 +829,16 @@ static void progress_save_local(const String& bookId, int ch_idx, int page) {
     st["bookId"] = bookId;
     st["c"] = ch_idx;
     st["p"] = page;
+    if (now_ts > 1700000000L) st["ts"] = now_ts;
     st["title"] = g_cur_book.title;   // 快速恢复用（不依赖书架加载）
     st["cover"] = g_cur_book.cover;
     st["format"] = g_format;
     sd_atomic_write_json("/weread/state.json", st);
 }
 
-static bool progress_load_local(const String& bookId, int& ch_idx, int& page) {
+static bool progress_load_local(const String& bookId, int& ch_idx, int& page, long* out_ts = nullptr) {
     ch_idx = 0; page = 0;
+    if (out_ts) *out_ts = 0;
     if (!storage_sd_ok()) return false;
     File f = SD.open("/weread/progress.json", "r");
     if (!f) return false;
@@ -839,6 +848,7 @@ static bool progress_load_local(const String& bookId, int& ch_idx, int& page) {
     if (e || !doc[bookId].is<JsonObject>()) return false;
     ch_idx = doc[bookId]["c"] | 0;
     page   = doc[bookId]["p"] | 0;
+    if (out_ts) *out_ts = doc[bookId]["ts"] | 0L;
     return ch_idx > 0 || page > 0;
 }
 
@@ -1099,14 +1109,17 @@ static bool net_actor_drain_hi(WifiLease& lease) {
             g_shelf_refresh_err = err;
             if (g_shelf_refresh_sem) xSemaphoreGive(g_shelf_refresh_sem);
         } else if (cmd.type == NET_HI_PUSH_PROGRESS) {
-            static unsigned long last_up = 0;
-            if (millis() - last_up < 5000) continue;
-            last_up = millis();
+            // 合并队列中连续的进度推送，始终只发最新一条，不再静默丢弃！
+            NetHiCmd next_cmd;
+            while (xQueuePeek(g_net_hi_q, &next_cmd, 0) == pdTRUE && next_cmd.type == NET_HI_PUSH_PROGRESS) {
+                xQueueReceive(g_net_hi_q, &cmd, 0);
+            }
             if (lease.acquire(3500)) {
+                if ((long)time(nullptr) < 1700000000L) v2_rtc_sync_from_ntp();
                 net_lock();
                 String err;
                 if (weread_api::uploadProgress(cmd.bookId, cmd.uid, cmd.cidx, cmd.pct, err, cmd.offset, String(cmd.summary)))
-                    Serial.printf("[NetActor] 精准进度已上传 ch=%d off=%d (%d%%)\n", cmd.cidx, cmd.offset, cmd.pct);
+                    Serial.printf("[NetActor] 精准进度已上传 uid=%s ch=%d off=%d (%d%%)\n", cmd.uid, cmd.cidx, cmd.offset, cmd.pct);
                 else
                     Serial.println("[NetActor] 进度上传失败: " + err);
                 net_unlock();
@@ -1507,6 +1520,7 @@ static void net_actor_worker(void*) {
 
 static int calc_current_chapter_offset();
 static String get_current_page_summary();
+static void get_cloud_chapter_and_offset(int ch_idx, int local_off, String& out_uid, int& out_cidx, int& out_off);
 
 // 上传当前进度（非阻塞：直接推入 NetActor 高优指令队列，携带精准 offset + summary；force 跳过节流粗筛）
 static void maybe_upload_progress(bool force) {
@@ -1520,18 +1534,20 @@ static void maybe_upload_progress(bool force) {
     NetHiCmd cmd{};
     cmd.type = NET_HI_PUSH_PROGRESS;
     BookEntry& b = g_cur_book;
-    ChapterEntry& ch = g_chapters[g_ch_idx];
+    String cloud_uid;
+    int cloud_cidx = 0, cloud_off = 0;
+    get_cloud_chapter_and_offset(g_ch_idx, calc_current_chapter_offset(), cloud_uid, cloud_cidx, cloud_off);
     strlcpy(cmd.bookId, b.bookId.c_str(), sizeof(cmd.bookId));
-    strlcpy(cmd.uid, ch.chapterUid.c_str(), sizeof(cmd.uid));
-    cmd.cidx = ch.chapterIdx;
+    strlcpy(cmd.uid, cloud_uid.c_str(), sizeof(cmd.uid));
+    cmd.cidx = cloud_cidx;
     // v3.2: 修复原先误用本章节页码百分比(如29/35=83%)覆盖整书进度并上传云端的 Bug，统一改为整书进度！
     cmd.pct = g_chapters.empty() ? 0 : (int)((long)(g_ch_idx + 1) * 100 / (long)g_chapters.size());
-    cmd.offset = calc_current_chapter_offset();
+    cmd.offset = cloud_off;
     String sm = get_current_page_summary();
     strlcpy(cmd.summary, sm.c_str(), sizeof(cmd.summary));
     xQueueSend(g_net_hi_q, &cmd, 0);
     // 本地书架进度同步更新（显示用）
-    b.progress = cmd.pct; b.progressChapterUid = ch.chapterUid;
+    b.progress = cmd.pct; b.progressChapterUid = cloud_uid;
     b.readUpdateTime = (uint32_t)time(nullptr);
     for (size_t i = 0; i < g_shelf.size(); i++) {
         if (g_shelf[i].bookId == b.bookId) {
@@ -2233,6 +2249,16 @@ static void toc_tsv_save(const String& bookId, const std::vector<ChapterEntry>& 
         }
         out += '\t';
         out.append(ce.tar.c_str(), ce.tar.length());
+        if (ce.cloudUid.length()) {
+            out += '\t';
+            out.append(ce.cloudUid.c_str(), ce.cloudUid.length());
+            out += '\t';
+            int n2 = snprintf(idx_buf, sizeof(idx_buf), "%d", ce.cloudIdx);
+            out.append(idx_buf, n2);
+            out += '\t';
+            int n3 = snprintf(idx_buf, sizeof(idx_buf), "%d", ce.cloudBaseOff);
+            out.append(idx_buf, n3);
+        }
         out += '\n';
     }
     String path = toc_tsv_path(bookId);
@@ -2301,7 +2327,32 @@ static bool toc_tsv_load(const String& bookId, std::vector<ChapterEntry>& out, S
                 if (t3) {
                     *t3 = '\0';
                     ce.title = t2 + 1;
-                    if (*(t3 + 1) != '\0') ce.tar = t3 + 1;
+                    char* f4 = t3 + 1;
+                    size_t r3 = len - (size_t)(f4 - p);
+                    char* t4 = (char*)memchr(f4, '\t', r3);
+                    if (t4) {
+                        *t4 = '\0';
+                        if (*f4 != '\0') ce.tar = f4;
+                        char* f5 = t4 + 1;
+                        size_t r4 = len - (size_t)(f5 - p);
+                        char* t5 = (char*)memchr(f5, '\t', r4);
+                        if (t5) {
+                            *t5 = '\0';
+                            if (*f5 != '\0') ce.cloudUid = f5;
+                            char* f6 = t5 + 1;
+                            size_t r5 = len - (size_t)(f6 - p);
+                            char* t6 = (char*)memchr(f6, '\t', r5);
+                            if (t6) {
+                                *t6 = '\0';
+                                ce.cloudIdx = atoi(f6);
+                                ce.cloudBaseOff = atoi(t6 + 1);
+                            } else {
+                                ce.cloudIdx = atoi(f6);
+                            }
+                        }
+                    } else if (*f4 != '\0') {
+                        ce.tar = f4;
+                    }
                 } else {
                     ce.title = t2 + 1;
                 }
@@ -2347,6 +2398,11 @@ static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out,
         ce.title      = c["t"].as<String>();
         ce.chapterIdx = c["i"] | 0;
         ce.tar        = c["tar"].as<String>();
+        if (!c["cu"].isNull()) {
+            ce.cloudUid     = c["cu"].as<String>();
+            ce.cloudIdx     = c["ci"] | 0;
+            ce.cloudBaseOff = c["co"] | 0;
+        }
         if (ce.chapterUid.length()) out.push_back(ce);
     }
     if (!out.empty()) toc_tsv_save(bookId, out, format);
@@ -2362,6 +2418,11 @@ static void toc_cache_save(const String& bookId, const std::vector<ChapterEntry>
         JsonObject c = arr.add<JsonObject>();
         c["u"] = ce.chapterUid; c["t"] = ce.title; c["i"] = ce.chapterIdx;
         if (ce.tar.length()) c["tar"] = ce.tar;
+        if (ce.cloudUid.length()) {
+            c["cu"] = ce.cloudUid;
+            c["ci"] = ce.cloudIdx;
+            c["co"] = ce.cloudBaseOff;
+        }
     }
     sd_atomic_write_json(toc_cache_path(bookId), doc);
     toc_tsv_save(bookId, chs, format);
@@ -2683,11 +2744,59 @@ static String strip_ws_for_match(const String& s) {
     return out;
 }
 
+static void get_cloud_chapter_and_offset(int ch_idx, int local_off, String& out_uid, int& out_cidx, int& out_off) {
+    if (g_chapters.empty()) { out_uid = ""; out_cidx = 0; out_off = max(0, local_off); return; }
+    int idx = constrain(ch_idx, 0, (int)g_chapters.size() - 1);
+    const ChapterEntry& ch = g_chapters[idx];
+    if (ch.cloudUid.length()) {
+        out_uid = ch.cloudUid.c_str();
+        out_cidx = ch.cloudIdx;
+        out_off = max(0, ch.cloudBaseOff + max(0, local_off));
+    } else {
+        out_uid = ch.chapterUid.c_str();
+        out_cidx = ch.chapterIdx;
+        out_off = max(0, local_off);
+    }
+}
+
 static int find_cloud_chapter_idx(const weread_api::CloudProgress& cp) {
     if (cp.chapterUid.length()) {
         for (int i = 0; i < (int)g_chapters.size(); i++) {
             if (g_chapters[i].chapterUid == cp.chapterUid) return i;
         }
+    }
+    // 自动拆章 TXT 兼容：匹配原始 cloudUid（或 cloudIdx），按 chapterOffset / summary 定位子章
+    int first_auto = -1, last_auto_by_off = -1;
+    for (int i = 0; i < (int)g_chapters.size(); i++) {
+        if (!g_chapters[i].cloudUid.length()) continue;
+        bool match = (cp.chapterUid.length() && g_chapters[i].cloudUid == cp.chapterUid) ||
+                     (!cp.chapterUid.length() && cp.chapterIdx > 0 && g_chapters[i].cloudIdx == cp.chapterIdx);
+        if (!match) continue;
+        if (first_auto < 0) first_auto = i;
+        if (cp.chapterOffset > 0 && g_chapters[i].cloudBaseOff <= cp.chapterOffset) {
+            last_auto_by_off = i;
+        }
+    }
+    if (first_auto >= 0) {
+        if (last_auto_by_off >= 0) return last_auto_by_off;
+        // 云端 chapterOffset 为 0 时，尝试用 summary 在拆出的子章缓存中精确定位
+        String clean_sm = strip_ws_for_match(cp.summary);
+        if (clean_sm.length() >= 9 && g_cur_book.bookId.length()) {
+            int kl = min((int)clean_sm.length(), 18);
+            while (kl < (int)clean_sm.length() && ((uint8_t)clean_sm[kl] & 0xC0) == 0x80) kl++;
+            String key = clean_sm.substring(0, kl);
+            for (int i = first_auto; i < (int)g_chapters.size(); i++) {
+                if (!g_chapters[i].cloudUid.length()) continue;
+                if (cp.chapterUid.length() && g_chapters[i].cloudUid != cp.chapterUid) continue;
+                std::vector<ContentBlock> tmp_blks;
+                if (!blocks_cache_load(g_cur_book.bookId, g_chapters[i].chapterUid, tmp_blks)) continue;
+                for (const auto& blk : tmp_blks) {
+                    if (blk.is_image) continue;
+                    if (strip_ws_for_match(blk.text).indexOf(key) >= 0) return i;
+                }
+            }
+        }
+        return first_auto;
     }
     if (cp.chapterIdx > 0) {
         for (int i = 0; i < (int)g_chapters.size(); i++) {
@@ -2699,10 +2808,9 @@ static int find_cloud_chapter_idx(const weread_api::CloudProgress& cp) {
     return -1;
 }
 
-// 计算当前页起始位置在章内的 Unicode 字符偏移（与微信读书 chapterOffset 单位严格一致）
-static int calc_current_chapter_offset() {
-    if (g_pages.empty() || g_page < 0 || g_page >= (int)g_pages.size()) return 0;
-    Cursor c = g_pages[g_page];
+static int calc_page_chapter_offset(int p) {
+    if (g_pages.empty() || p < 0 || p >= (int)g_pages.size()) return 0;
+    Cursor c = g_pages[p];
     int total = 0;
     for (int i = 0; i < c.blk && i < (int)g_blocks.size(); i++) {
         if (!g_blocks[i].is_image) total += utf8_char_count(g_blocks[i].text, g_blocks[i].text.length());
@@ -2713,23 +2821,50 @@ static int calc_current_chapter_offset() {
     return total;
 }
 
+// 计算当前页起始位置在章内的 Unicode 字符偏移（与微信读书 chapterOffset 单位严格一致）
+static int calc_current_chapter_offset() {
+    return calc_page_chapter_offset(g_page);
+}
+
+// 跨 ContentBlock 提取当前页开头约 66 字节有效正文摘要（避免块边界/短标题导致摘要过短）
 static String get_current_page_summary() {
     if (g_pages.empty() || g_page < 0 || g_page >= (int)g_pages.size()) return "";
     Cursor c = g_pages[g_page];
-    for (int i = c.blk; i < (int)g_blocks.size(); i++) {
+    String out;
+    out.reserve(76);
+    bool last_space = true; // 跳过开头空白
+    for (int i = c.blk; i < (int)g_blocks.size() && (int)out.length() < 66; i++) {
         if (g_blocks[i].is_image) continue;
         int start = (i == c.blk) ? c.off : 0;
-        int blen = (int)g_blocks[i].text.length();
-        if (start >= blen) continue;
-        int end = min(blen, start + 66);
-        while (end > start && ((uint8_t)g_blocks[i].text[end] & 0xC0) == 0x80) end--;
-        String s = g_blocks[i].text.substring(start, end);
-        s.replace("\r", "");
-        s.replace("\n", " ");
-        s.trim();
-        if (s.length()) return s;
+        const String& txt = g_blocks[i].text;
+        int blen = (int)txt.length();
+        for (int pos = start; pos < blen && (int)out.length() < 66; ) {
+            uint8_t ch = (uint8_t)txt[pos];
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                if (!last_space && out.length() > 0) { out += ' '; last_space = true; }
+                pos++;
+                continue;
+            }
+            // 跳过全角空格 U+3000 (E3 80 80)
+            if (ch == 0xE3 && pos + 2 < blen && (uint8_t)txt[pos + 1] == 0x80 && (uint8_t)txt[pos + 2] == 0x80) {
+                if (!last_space && out.length() > 0) { out += ' '; last_space = true; }
+                pos += 3;
+                continue;
+            }
+            int clen = 1;
+            if ((ch & 0xE0) == 0xC0) clen = 2;
+            else if ((ch & 0xF0) == 0xE0) clen = 3;
+            else if ((ch & 0xF8) == 0xF0) clen = 4;
+            if (pos + clen > blen) break;
+            if ((int)out.length() + clen > 66 && out.length() > 0) { i = (int)g_blocks.size(); break; }
+            for (int k = 0; k < clen; k++) out += txt[pos + k];
+            last_space = false;
+            pos += clen;
+        }
+        if (!last_space && out.length() > 0 && (int)out.length() < 66) { out += ' '; last_space = true; }
     }
-    return "";
+    out.trim();
+    return out;
 }
 
 static String get_page_text_slice(int p) {
@@ -2746,40 +2881,78 @@ static String get_page_text_slice(int p) {
     return out;
 }
 
-static int find_page_for_chapter_offset(int target_off, const String& summary) {
+// UTF-8 字符边界安全子串 [start_byte, start_byte + want_bytes)
+static String utf8_slice_at(const String& s, int start_byte, int want_bytes) {
+    int len = (int)s.length();
+    if (start_byte >= len || want_bytes <= 0) return "";
+    int st = start_byte;
+    while (st < len && ((uint8_t)s[st] & 0xC0) == 0x80) st++;
+    int ed = min(len, st + want_bytes);
+    while (ed < len && ((uint8_t)s[ed] & 0xC0) == 0x80) ed++;
+    if (ed <= st) return "";
+    return s.substring(st, ed);
+}
+
+static int find_page_for_chapter_offset(int target_off, const String& summary, bool* matched_by_summary = nullptr) {
+    if (matched_by_summary) *matched_by_summary = false;
     if (g_pages.empty()) return 0;
-    // 1. 优先用去空格摘要在每一页真实范围内精确匹配（个人导入 TXT 的 chapterOffset 常为 0，摘要最准）
+
+    // 1. 优先用去空格摘要在相邻两页拼接窗口中做多滑窗精确匹配（彻底解决跨页断句与开头差异）
     String clean_sm = strip_ws_for_match(summary);
     if (clean_sm.length() >= 9) {
-        // 先试前 24 字节（约 8 个汉字），再回退 12 字节（约 4 个汉字）
-        const int try_lens[2] = { 24, 12 };
-        for (int t = 0; t < 2; t++) {
-            if ((int)clean_sm.length() < try_lens[t]) continue;
-            // 确保在 UTF-8 字符边界截断
-            int kl = try_lens[t];
-            while (kl < (int)clean_sm.length() && ((uint8_t)clean_sm[kl] & 0xC0) == 0x80) kl++;
-            String key = clean_sm.substring(0, kl);
-            for (int p = 0; p < (int)g_pages.size(); p++) {
-                String ptxt = strip_ws_for_match(get_page_text_slice(p));
-                if (ptxt.indexOf(key) >= 0) {
-                    Serial.printf("[同步] 摘要精确命中第 %d/%d 页\n", p + 1, (int)g_pages.size());
-                    return p;
+        std::vector<String> keys;
+        auto add_key = [&](const String& k) {
+            if (k.length() < 9) return;
+            for (const auto& ex : keys) if (ex == k) return;
+            keys.push_back(k);
+        };
+        int sm_len = (int)clean_sm.length();
+        if (sm_len >= 24) {
+            add_key(utf8_slice_at(clean_sm, 0, 24));
+            if (sm_len >= 36) add_key(utf8_slice_at(clean_sm, sm_len / 3, 24));
+        }
+        if (sm_len >= 15) {
+            add_key(utf8_slice_at(clean_sm, 0, 15));
+            if (sm_len >= 24) add_key(utf8_slice_at(clean_sm, sm_len / 3, 15));
+        }
+        add_key(utf8_slice_at(clean_sm, 0, min(sm_len, 12)));
+
+        int npages = (int)g_pages.size();
+        for (const auto& key : keys) {
+            int best_p = -1;
+            int best_dist = 0x7fffffff;
+            String cur_clean = strip_ws_for_match(get_page_text_slice(0));
+            for (int p = 0; p < npages; p++) {
+                String nxt_clean = (p + 1 < npages) ? strip_ws_for_match(get_page_text_slice(p + 1)) : "";
+                String win = cur_clean;
+                if (nxt_clean.length()) {
+                    win += utf8_slice_at(nxt_clean, 0, min((int)nxt_clean.length(), 160));
                 }
+                int hit = win.indexOf(key);
+                if (hit >= 0 && hit < (int)cur_clean.length()) {
+                    if (target_off > 0) {
+                        int dist = abs(calc_page_chapter_offset(p) - target_off);
+                        if (best_p < 0 || dist < best_dist) { best_p = p; best_dist = dist; }
+                    } else {
+                        best_p = p;
+                        break;
+                    }
+                }
+                cur_clean = std::move(nxt_clean);
+            }
+            if (best_p >= 0) {
+                if (matched_by_summary) *matched_by_summary = true;
+                Serial.printf("[同步] 摘要跨页精确命中第 %d/%d 页 (keyLen=%d)\n", best_p + 1, npages, (int)key.length());
+                return best_p;
             }
         }
     }
+
     // 2. 回退用 Unicode 字符偏移定位
     if (target_off <= 0) return 0;
     int best_p = 0;
     for (int p = 0; p < (int)g_pages.size(); p++) {
-        Cursor c = g_pages[p];
-        int acc = 0;
-        for (int i = 0; i < c.blk && i < (int)g_blocks.size(); i++) {
-            if (!g_blocks[i].is_image) acc += utf8_char_count(g_blocks[i].text, g_blocks[i].text.length());
-        }
-        if (c.blk < (int)g_blocks.size() && !g_blocks[c.blk].is_image) {
-            acc += utf8_char_count(g_blocks[c.blk].text, c.off);
-        }
+        int acc = calc_page_chapter_offset(p);
         if (acc <= target_off) best_p = p;
         else break;
     }
@@ -2850,41 +3023,54 @@ static void apply_bg_pull_sync_if_ready() {
 
     if (g_screen == SCR_READING && g_cur_book.bookId == g_bg_sync_book && !g_chapters.empty()) {
         int cloud_ch_idx = find_cloud_chapter_idx(cp);
-        int local_off = calc_current_chapter_offset();
-        bool cloud_ahead = false;
-        if (cloud_ch_idx >= 0) {
-            if (cloud_ch_idx > g_ch_idx) cloud_ahead = true;
-            else if (cloud_ch_idx == g_ch_idx) {
-                int cloud_p = find_page_for_chapter_offset(cp.chapterOffset, cp.summary);
-                if (cloud_p > g_page || cp.chapterOffset > local_off + 60) cloud_ahead = true;
+        int local_ch_off = calc_current_chapter_offset();
+        int rel_cloud_off = (cloud_ch_idx >= 0) ? max(0, cp.chapterOffset - g_chapters[cloud_ch_idx].cloudBaseOff) : cp.chapterOffset;
+        bool summary_hit = false;
+        int cloud_p = (cloud_ch_idx == g_ch_idx) ? find_page_for_chapter_offset(rel_cloud_off, cp.summary, &summary_hit) : -1;
+
+        bool same_pos = (cloud_ch_idx == g_ch_idx) && (cloud_p == g_page);
+        bool cloud_wins = false;
+        bool local_wins = false;
+        if (!same_pos) {
+            if (cloud_ch_idx < 0) {
+                local_wins = true;
+            } else if (cp.updateTime > 1700000000L && g_local_prog_ts > 1700000000L && abs(cp.updateTime - g_local_prog_ts) > 5) {
+                if (cp.updateTime > g_local_prog_ts + 5) cloud_wins = true;
+                else local_wins = true;
+            } else {
+                if (cloud_ch_idx > g_ch_idx) cloud_wins = true;
+                else if (cloud_ch_idx < g_ch_idx) local_wins = true;
+                else if (cloud_p > g_page || (!summary_hit && rel_cloud_off > local_ch_off + 20)) cloud_wins = true;
+                else if (g_page > cloud_p || (!summary_hit && local_ch_off > rel_cloud_off + 20)) local_wins = true;
             }
         }
-        if (cloud_ahead) {
-            Serial.printf("[同步线程] 手机进度更靠后 (云端 ch=%d off=%d > 本地 ch=%d off=%d)，无感跟进\n",
-                          cloud_ch_idx + 1, cp.chapterOffset, g_ch_idx + 1, local_off);
+
+        if (cloud_wins) {
+            Serial.printf("[同步线程] 云端更新/领先 (云端 ch=%d off=%d ts=%ld -> 本地 ch=%d page=%d off=%d ts=%ld)，无感跟进\n",
+                          cloud_ch_idx + 1, cp.chapterOffset, cp.updateTime, g_ch_idx + 1, g_page + 1, local_ch_off, g_local_prog_ts);
             g_cur_book.progressChapterUid = cp.chapterUid;
             g_cur_book.progress = cp.progress;
-            g_pending_sync = false;
             if (cloud_ch_idx != g_ch_idx) {
                 open_chapter(cloud_ch_idx, 0);
+                rel_cloud_off = max(0, cp.chapterOffset - g_chapters[g_ch_idx].cloudBaseOff);
             }
-            int target_p = find_page_for_chapter_offset(cp.chapterOffset, cp.summary);
+            int target_p = find_page_for_chapter_offset(rel_cloud_off, cp.summary);
             if (target_p != g_page) {
                 g_page = constrain(target_p, 0, max(0, (int)g_pages.size() - 1));
                 invalidate_prerender();
                 render_page(epd_mode_t::epd_fast, true);
             }
+            g_pending_sync = false;
+            g_local_prog_ts = max(cp.updateTime, (long)time(nullptr));
+            g_last_progsave_ms = 0;
             progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         } else {
-            // v3.12: 若本地确实比手机更靠后，顺手把精准 offset + summary 异步推送给手机！
-            bool local_ahead = (cloud_ch_idx < 0) || (g_ch_idx > cloud_ch_idx) ||
-                               (g_ch_idx == cloud_ch_idx && local_off > cp.chapterOffset + 60);
-            if (local_ahead) {
-                Serial.printf("[同步线程] 本地更靠后 (本地 ch=%d off=%d > 云端 ch=%d off=%d)，异步精准推送至手机\n",
-                              g_ch_idx + 1, local_off, cloud_ch_idx + 1, cp.chapterOffset);
+            if (local_wins) {
+                Serial.printf("[同步线程] 本地更新/领先 (本地 ch=%d page=%d off=%d ts=%ld -> 云端 ch=%d off=%d ts=%ld)，异步精准推送至手机\n",
+                              g_ch_idx + 1, g_page + 1, local_ch_off, g_local_prog_ts, cloud_ch_idx + 1, cp.chapterOffset, cp.updateTime);
                 maybe_upload_progress(true);
             } else {
-                Serial.printf("[同步线程] 两端进度已一致 (ch=%d)\n", g_ch_idx + 1);
+                Serial.printf("[同步线程] 两端进度已一致 (ch=%d page=%d)\n", g_ch_idx + 1, g_page + 1);
             }
             if (g_screen == SCR_READING && !g_reader_menu_open) {
                 draw_sync_bottom_bar(100);
@@ -2918,51 +3104,65 @@ static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
     bool got_cloud = weread_api::getBookProgress(g_cur_book.bookId, cp, err);
     int cloud_ch_idx = got_cloud ? find_cloud_chapter_idx(cp) : -1;
 
-    int local_off = calc_current_chapter_offset();
-    bool cloud_ahead = false;
-    bool local_ahead = false;
-    if (cloud_ch_idx >= 0) {
-        if (cloud_ch_idx > g_ch_idx) cloud_ahead = true;
-        else if (cloud_ch_idx < g_ch_idx) local_ahead = true;
-        else {
-            // 同章优先结合摘要与字符偏移判断页码（个人导入 TXT 的 chapterOffset 可能为 0，summary 仍精准）
-            int cloud_p = find_page_for_chapter_offset(cp.chapterOffset, cp.summary);
-            if (cloud_p > g_page || cp.chapterOffset > local_off + 60) cloud_ahead = true;
-            else if (g_page > cloud_p || local_off > cp.chapterOffset + 60) local_ahead = true;
+    int local_ch_off = calc_current_chapter_offset();
+    int rel_cloud_off = (cloud_ch_idx >= 0) ? max(0, cp.chapterOffset - g_chapters[cloud_ch_idx].cloudBaseOff) : cp.chapterOffset;
+    bool summary_hit = false;
+    int cloud_p = (cloud_ch_idx == g_ch_idx) ? find_page_for_chapter_offset(rel_cloud_off, cp.summary, &summary_hit) : -1;
+
+    bool same_pos = (cloud_ch_idx == g_ch_idx) && (cloud_p == g_page);
+    bool cloud_wins = false;
+    bool local_wins = false;
+    if (!same_pos) {
+        if (cloud_ch_idx >= 0) {
+            if (cp.updateTime > 1700000000L && g_local_prog_ts > 1700000000L && abs(cp.updateTime - g_local_prog_ts) > 5) {
+                if (cp.updateTime > g_local_prog_ts + 5) cloud_wins = true;
+                else local_wins = true;
+            } else {
+                if (cloud_ch_idx > g_ch_idx) cloud_wins = true;
+                else if (cloud_ch_idx < g_ch_idx) local_wins = true;
+                else if (cloud_p > g_page || (!summary_hit && rel_cloud_off > local_ch_off + 20)) cloud_wins = true;
+                else if (g_page > cloud_p || (!summary_hit && local_ch_off > rel_cloud_off + 20)) local_wins = true;
+            }
+        } else if (is_push) {
+            local_wins = true;
         }
-    } else if (is_push) {
-        local_ahead = true;
     }
 
-    if (cloud_ahead) {
-        // 手机比电纸书更靠后 → 绝不覆盖手机，电纸书主动跟进跳转！
-        Serial.printf("[同步] 手机进度更靠后 (云端 ch=%d off=%d > 本地 ch=%d off=%d)，跳转跟进\n",
-                      cloud_ch_idx + 1, cp.chapterOffset, g_ch_idx + 1, local_off);
+    if (cloud_wins) {
+        // 云端更新/领先 → 电纸书主动跟进跳转！
+        Serial.printf("[同步] 云端更新/领先 (云端 ch=%d off=%d ts=%ld -> 本地 ch=%d page=%d off=%d ts=%ld)，跳转跟进\n",
+                      cloud_ch_idx + 1, cp.chapterOffset, cp.updateTime, g_ch_idx + 1, g_page + 1, local_ch_off, g_local_prog_ts);
         g_cur_book.progressChapterUid = cp.chapterUid;
         g_cur_book.progress = cp.progress;
-        g_pending_sync = false;
         net_unlock();
         if (g_screen == SCR_READING) {
             if (cloud_ch_idx != g_ch_idx) {
                 open_chapter(cloud_ch_idx, 0);
+                rel_cloud_off = max(0, cp.chapterOffset - g_chapters[g_ch_idx].cloudBaseOff);
             }
-            int target_p = find_page_for_chapter_offset(cp.chapterOffset, cp.summary);
+            int target_p = find_page_for_chapter_offset(rel_cloud_off, cp.summary);
             if (target_p != g_page) {
                 g_page = constrain(target_p, 0, max(0, (int)g_pages.size() - 1));
                 invalidate_prerender();
                 render_page(epd_mode_t::epd_fast, true);
             }
+            g_pending_sync = false;
+            g_local_prog_ts = max(cp.updateTime, (long)time(nullptr));
+            g_last_progsave_ms = 0;
             progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         }
-    } else if ((is_push || g_pending_sync) && (local_ahead || !got_cloud)) {
-        // 本地确实更靠后 → 精确上传 chapterOffset + summary
-        ChapterEntry& ch = g_chapters[constrain(g_ch_idx, 0, (int)g_chapters.size() - 1)];
+    } else if ((is_push || g_pending_sync) && (local_wins || !got_cloud)) {
+        // 本地更新/领先 → 精确上传真实云端 chapterUid + chapterOffset + summary
+        if ((long)time(nullptr) < 1700000000L) v2_rtc_sync_from_ntp();
+        String cloud_uid;
+        int cloud_cidx = 0, cloud_off = 0;
+        get_cloud_chapter_and_offset(g_ch_idx, local_ch_off, cloud_uid, cloud_cidx, cloud_off);
         int book_pct = (int)((long)(g_ch_idx + 1) * 100 / max(1, (int)g_chapters.size()));
         String sm = get_current_page_summary();
-        if (weread_api::uploadProgress(g_cur_book.bookId, ch.chapterUid, ch.chapterIdx, book_pct, err, local_off, sm)) {
-            Serial.printf("[同步] 已精准推送至微信读书: ch=%d off=%d (%d%%)\n", g_ch_idx + 1, local_off, book_pct);
+        if (weread_api::uploadProgress(g_cur_book.bookId, cloud_uid, cloud_cidx, book_pct, err, cloud_off, sm)) {
+            Serial.printf("[同步] 已精准推送至微信读书: uid=%s ch=%d off=%d (%d%%)\n", cloud_uid.c_str(), g_ch_idx + 1, cloud_off, book_pct);
             g_cur_book.progress = book_pct;
-            g_cur_book.progressChapterUid = ch.chapterUid;
+            g_cur_book.progressChapterUid = cloud_uid;
             g_pending_sync = false;
         } else {
             Serial.println("[同步] 推送失败: " + err);
@@ -2995,12 +3195,14 @@ static void continue_reading() {
     BookEntry& b = g_cur_book;
     int ch_idx = 0, page = 0;
     int loc_ch = 0, loc_page = 0;
-    bool has_loc = progress_load_local(b.bookId, loc_ch, loc_page);
+    long loc_ts = 0;
+    bool has_loc = progress_load_local(b.bookId, loc_ch, loc_page, &loc_ts);
+    g_local_prog_ts = loc_ts;
 
     int srv_ch = -1;
     if (b.progressChapterUid.length()) {
         for (int i = 0; i < (int)g_chapters.size(); i++)
-            if (g_chapters[i].chapterUid == b.progressChapterUid) { srv_ch = i; break; }
+            if (g_chapters[i].chapterUid == b.progressChapterUid || g_chapters[i].cloudUid == b.progressChapterUid) { srv_ch = i; break; }
     }
 
     if (has_loc && (srv_ch < 0 || loc_ch >= srv_ch)) {
@@ -3014,6 +3216,8 @@ static void continue_reading() {
     ch_idx = constrain(ch_idx, 0, (int)g_chapters.size() - 1);
     Serial.printf("[继续阅读] 秒开 ch=%d page=%d，后台静默同步云端最新进度\n", ch_idx + 1, page + 1);
     open_chapter(ch_idx, page);
+    g_local_prog_ts = loc_ts;
+    g_pending_sync = false;
     start_bg_pull_sync(b.bookId); // 交由 Core 0 NetActor 高优队列后台拉手机最新进度，绝不卡开书！
 }
 
@@ -3075,6 +3279,12 @@ static bool auto_split_txt_chapters_if_needed(const String& bookId) {
     for (size_t ci = 0; ci < g_chapters.size(); ci++) {
         std::vector<ContentBlock> blks;
         if (!blocks_cache_load(bookId, g_chapters[ci].chapterUid, blks)) continue;
+        // 保留原始云端章节映射，确保拆章后双向同步仍能精准映射回云端 chapterUid + 字符偏移
+        String orig_cloud_uid = g_chapters[ci].cloudUid.length() ? String(g_chapters[ci].cloudUid.c_str()) : String(g_chapters[ci].chapterUid.c_str());
+        int orig_cloud_idx = g_chapters[ci].cloudUid.length() ? g_chapters[ci].cloudIdx : g_chapters[ci].chapterIdx;
+        int orig_base_off = g_chapters[ci].cloudBaseOff;
+        int running_chars = 0;
+        int sub_start_chars = 0;
         // 把本大章的纯文本拼起来按行扫描标题
         String cur_title = g_chapters[ci].title;
         std::vector<ContentBlock> cur_blocks;
@@ -3092,6 +3302,9 @@ static bool auto_split_txt_chapters_if_needed(const String& bookId) {
                 ce.chapterUid = "auto_" + String(split_idx);
                 ce.title = cur_title.length() ? cur_title : ("第" + String(split_idx) + "章");
                 ce.chapterIdx = split_idx;
+                ce.cloudUid = orig_cloud_uid;
+                ce.cloudIdx = orig_cloud_idx;
+                ce.cloudBaseOff = orig_base_off + sub_start_chars;
                 blocks_cache_save(bookId, ce.chapterUid, cur_blocks);
                 new_chs.push_back(ce);
                 cur_blocks.clear();
@@ -3104,10 +3317,12 @@ static bool auto_split_txt_chapters_if_needed(const String& bookId) {
             while (pos < len) {
                 int nl = blk.text.indexOf('\n', pos);
                 if (nl < 0) nl = len;
+                int line_chars = utf8_char_count(blk.text.substring(pos, nl), nl - pos) + ((nl < len) ? 1 : 0);
                 String line = blk.text.substring(pos, nl);
                 line.trim();
                 if (is_txt_chapter_heading(line) && (cur_buf.length() > 120 || !cur_blocks.empty())) {
                     flush_sub();
+                    sub_start_chars = running_chars;
                     cur_title = line;
                 } else {
                     if (cur_buf.length() > 40000) {
@@ -3118,6 +3333,7 @@ static bool auto_split_txt_chapters_if_needed(const String& bookId) {
                     cur_buf += line;
                     cur_buf += '\n';
                 }
+                running_chars += line_chars;
                 pos = nl + 1;
             }
         }
@@ -3498,8 +3714,11 @@ static bool try_restore_reading() {
         return false;
     }
     c = constrain(c, 0, (int)g_chapters.size() - 1);
+    long saved_ts = doc["ts"] | 0L;
     Serial.printf("[睡眠] 恢复《%s》ch=%d page=%d\n", g_cur_book.title.c_str(), c, p);
     open_chapter(c, p);
+    g_local_prog_ts = saved_ts;
+    g_pending_sync = false;
     if (g_screen == SCR_READING) {
         start_bg_pull_sync(g_cur_book.bookId); // 开机秒开后在后台静默核对云端进度，绝不卡住屏幕操作！
     }
@@ -3567,6 +3786,8 @@ static void open_chapter(int ch_idx, int page) {
     epd_mode_t ch_mode = (g_v2.refresh_mode == 3) ? epd_mode_t::epd_quality : epd_mode_t::epd_fast;
     render_page(ch_mode, false); // v3.14: 换章异步推屏 + 延迟预渲染 + 异步落盘，缓存命中时 <0.35s 秒换章！
     if (g_touch_q) xQueueReset(g_touch_q);
+    g_pending_sync = true;
+    { long now_ts = (long)time(nullptr); if (now_ts > 1700000000L) g_local_prog_ts = now_ts; }
     progress_mark_dirty();
     trigger_prefetch_next5(b.bookId, g_ch_idx);
     if (g_imgpre_q) xQueueOverwrite(g_imgpre_q, &g_ch_idx);
@@ -3909,6 +4130,7 @@ static void turn_page(int delta) {
     g_fast_count++;
     g_last_auto_turn_ms = millis();
     g_pending_sync = true; // 记为本地新进度，退出/休眠时统一短连推云端（翻页过程 0 联网）
+    { long now_ts = (long)time(nullptr); if (now_ts > 1700000000L) g_local_prog_ts = now_ts; }
 
     bool do_full = (g_v2.refresh_mode == 3) ||
                    ((g_v2.full_refresh_every > 0) && (g_fast_count % g_v2.full_refresh_every == 0));
