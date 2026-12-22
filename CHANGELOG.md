@@ -2,6 +2,24 @@
 
 本文件记录 `weread-v2` 分支的每次版本更新与修复详情。
 
+## v3.16 (2026-12-22)
+
+**架构 P0 治理：消除 2000 章网文内部 DRAM 溢出 + 统一全局 SD/SPI 总线锁 + 修复跨核数据竞争**
+
+- **全量替换误用的 `ps_malloc()` 为 `heap_caps_malloc(..., MALLOC_CAP_SPIRAM)`**（`src/main.cpp`、`src/weread_crypto.cpp`）
+  - 修复 `blocks_cache_load()`、`toc_tsv_load()`、`toc_cache_load()`、`weread_crypto.cpp` 4 处大缓冲在 `qio_opi` 构建下退化到 320KB 内部 DRAM 的问题，避免 1000~2000 章网文目录读取 OOM 或挤爆 Wi-Fi/TLS。
+- **2000 章目录保存全面迁入 PSRAM，立省 250KB+ 内部 DRAM 峰值**（`src/main.cpp`）
+  - `toc_tsv_save()` 改用 PSRAM 动态缓冲拼装目录，零内部 DRAM 占用。
+  - `toc_cache_save()` 停写冗余的 200KB `toc.json`（保留 `toc_cache_load()` 对旧缓存的只读兼容及 `book_get_cache_stat()` 对 `toc.tsv` 的识别）。
+- **彻底统一全局 SD/SPI 总线互斥锁**（`src/main.cpp`）
+  - 删除与 `storage.cpp` 冲突的重复锁 `g_sd_mtx`，全工程统一只使用 `sd_lock()/sd_unlock()`。
+  - 补齐 `progress_load_local()`、`blocks_cache_exists()`、`toc_tsv_load()`、`toc_cache_load()`、`book_get_cache_stat()`、`book_download_done()` 的总线锁保护。
+  - Core 0 后台扫描 2000 章 `.blk` 目录改为每 16 个文件分片放锁 + `vTaskDelay(1)`，确保 Core 1 翻页读字库随时零等待插队，彻底杜绝双核抢 FSPI 乱码。
+- **修复后台同步状态跨核无锁读写竞争**（`src/main.cpp`）
+  - `g_bg_sync_book` / `g_bg_sync_cp` / `g_bg_sync_ready` 统一纳入 `g_stat_mtx` 保护，主线程采用 20ms 短超时读取不卡 UI。
+
+---
+
 ## v3.15 (2026-12-22)
 
 **核心修复：彻底解决 TXT 阅读内容双向同步定位不准 / 漏同步问题**

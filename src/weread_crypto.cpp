@@ -238,7 +238,7 @@ String decode_content_shards(const String& s0, const String& s1, const String& s
     // 先求解码后长度
     if (mbedtls_base64_decode(nullptr, 0, &out_len, (const uint8_t*)b64.c_str(), b64.length()) != MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL && out_len == 0)
         return "";
-    uint8_t* buf = (uint8_t*)ps_malloc(out_len + 1);
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(out_len + 1, MALLOC_CAP_SPIRAM);
     if (!buf) buf = (uint8_t*)malloc(out_len + 1);
     if (!buf) return "";
     size_t written = 0;

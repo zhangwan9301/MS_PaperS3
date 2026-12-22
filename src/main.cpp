@@ -668,7 +668,7 @@ static void layout_apply() {
 //          充电时严格单调递增（每 15s 最多升 1%）。Core 1 单核采样，Core 0 只读缓存防 I2C 争抢。
 static volatile int  g_cached_batt = -1;
 static volatile bool g_cached_charging = false;
-static SemaphoreHandle_t g_sd_mtx = nullptr;
+// v3.16: SD/SPI 总线统一只使用 storage.h 全局递归锁 sd_lock()/sd_unlock()，彻底消除双锁分裂导致的双核抢总线乱码！
 
 static void v3_sample_power_if_due(bool force = false) {
     static unsigned long last_ms = 0;
@@ -809,10 +809,10 @@ static void progress_save_local(const String& bookId, int ch_idx, int page) {
     if (millis() - g_last_progsave_ms < 3000) return; // 翻页节流 3s
     g_last_progsave_ms = millis();
     JsonDocument doc;
-    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
+    sd_lock();
     File f = SD.open("/weread/progress.json", "r");
     if (f) { deserializeJson(doc, f); f.close(); }
-    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
+    sd_unlock();
     JsonObject o = doc[bookId].to<JsonObject>();
     o["c"] = ch_idx; o["p"] = page;
     long now_ts = (long)time(nullptr);
@@ -840,11 +840,13 @@ static bool progress_load_local(const String& bookId, int& ch_idx, int& page, lo
     ch_idx = 0; page = 0;
     if (out_ts) *out_ts = 0;
     if (!storage_sd_ok()) return false;
+    sd_lock();
     File f = SD.open("/weread/progress.json", "r");
-    if (!f) return false;
+    if (!f) { sd_unlock(); return false; }
     JsonDocument doc;
     DeserializationError e = deserializeJson(doc, f);
     f.close();
+    sd_unlock();
     if (e || !doc[bookId].is<JsonObject>()) return false;
     ch_idx = doc[bookId]["c"] | 0;
     page   = doc[bookId]["p"] | 0;
@@ -1052,8 +1054,12 @@ static bool net_actor_drain_hi(WifiLease& lease) {
             String bid(cmd.bookId);
             if (!bid.length()) continue;
             g_bg_sync_running = true;
-            g_bg_sync_book = bid;
-            g_bg_sync_ready = false;
+            if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+                g_bg_sync_ready = false;
+                xSemaphoreGive(g_stat_mtx);
+            } else {
+                g_bg_sync_ready = false;
+            }
             g_bg_sync_pct = 25;
             bool ok = false;
             weread_api::CloudProgress cp;
@@ -1069,9 +1075,13 @@ static bool net_actor_drain_hi(WifiLease& lease) {
                 v2_rtc_sync_from_ntp();
             }
             if (ok) {
-                g_bg_sync_cp = cp;
+                if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
+                    g_bg_sync_book = bid;
+                    g_bg_sync_cp = cp;
+                    g_bg_sync_ready = true;
+                    xSemaphoreGive(g_stat_mtx);
+                }
                 g_bg_sync_pct = 100;
-                g_bg_sync_ready = true;
             } else {
                 g_bg_sync_pct = 0;
             }
@@ -1379,6 +1389,7 @@ static void net_actor_worker(void*) {
             cached_hashes.reserve(min(total + 32, 2048));
             {
                 String dir_path = String(SD_CACHE_DIR) + "/" + bp.bookId;
+                sd_lock();
                 File d = SD.open(dir_path.c_str());
                 if (d) {
                     File e;
@@ -1396,10 +1407,15 @@ static void net_actor_worker(void*) {
                             }
                         }
                         e.close();
-                        if ((++sc & 15) == 0) vTaskDelay(1);
+                        if ((++sc & 15) == 0) {
+                            sd_unlock();
+                            vTaskDelay(1); // v3.16: 分片放锁让 Core 1 翻页读字库随时零等待插队！
+                            sd_lock();
+                        }
                     }
                     d.close();
                 }
+                sd_unlock();
             }
             std::sort(cached_hashes.begin(), cached_hashes.end());
             cached_hashes.erase(std::unique(cached_hashes.begin(), cached_hashes.end()), cached_hashes.end());
@@ -1580,8 +1596,8 @@ static bool blocks_cache_load(const String& bookId, const String& chapterUid, st
     if (!f) { sd_unlock(); return false; }
     size_t sz = f.size();
     if (sz < 3 || sz > 2 * 1024 * 1024) { f.close(); sd_unlock(); return false; }
-    // v3.8: 一次性整块读入 PSRAM 再内存解析（每章 20,000 次逐字节 f.read() → 1 次 bulk 读，耗时从 ~400ms 降至 ~3ms！）
-    char* buf = (char*)ps_malloc(sz + 1);
+    // v3.16: 必须用 heap_caps_malloc(MALLOC_CAP_SPIRAM) 真正落入 PSRAM（本构建 ps_malloc 恒返回 NULL）
+    char* buf = (char*)heap_caps_malloc(sz + 1, MALLOC_CAP_SPIRAM);
     if (!buf) buf = (char*)malloc(sz + 1);
     if (!buf) { f.close(); sd_unlock(); return false; }
     size_t rn = f.read((uint8_t*)buf, sz);
@@ -1628,7 +1644,11 @@ static bool blocks_cache_load(const String& bookId, const String& chapterUid, st
 }
 
 static bool blocks_cache_exists(const String& bookId, const String& chapterUid) {
-    return storage_sd_ok() && SD.exists(blocks_cache_path(bookId, chapterUid));
+    if (!storage_sd_ok()) return false;
+    sd_lock();
+    bool ex = SD.exists(blocks_cache_path(bookId, chapterUid));
+    sd_unlock();
+    return ex;
 }
 
 // 整本下载完成标记：<bookId>/done.flag 存章节总数；与当前目录数一致才算"已下载"
@@ -1763,7 +1783,9 @@ static BookCacheStat book_get_cache_stat(const String& bookId, bool force_rescan
     BookCacheStat st;
     st.scanned = true;
     String dir_path = String(SD_CACHE_DIR) + "/" + bookId;
-    if (SD.exists(dir_path.c_str())) {
+    sd_lock();
+    bool dir_ex = SD.exists(dir_path.c_str());
+    if (dir_ex) {
         st.bgdl = SD.exists((dir_path + "/bgdl.flag").c_str());
         File df = SD.open((dir_path + "/done.flag").c_str(), "r");
         if (df) {
@@ -1785,32 +1807,43 @@ static BookCacheStat book_get_cache_stat(const String& bookId, bool force_rescan
                 }
                 st.full_scanned = true;
             } else if (allow_dir_scan) {
+                sd_unlock();
                 // 仅允许 Core 0 后台线程做一次目录遍历，算完写入 count.txt 以后永不再扫
                 int toc_total = 0;
                 {
                     std::vector<ChapterEntry> tchs; String tfmt;
                     if (toc_cache_load(bookId, tchs, tfmt)) toc_total = (int)tchs.size();
                 }
+                sd_lock();
                 File d = SD.open(dir_path.c_str());
                 if (d) {
                     File e;
                     int sc = 0;
                     while ((e = d.openNextFile())) {
                         if (!e.isDirectory()) {
-                            String fn = e.name();
-                            if (fn.endsWith(".blk")) st.cached++;
+                            const char* nm = e.name();
+                            if (nm) {
+                                size_t nlen = strlen(nm);
+                                if (nlen > 4 && strcmp(nm + nlen - 4, ".blk") == 0) st.cached++;
+                            }
                         }
                         e.close();
-                        if ((++sc & 15) == 0) vTaskDelay(1); // 每 16 个文件让出 CPU/SPI 总线，绝不触发 task_wdt！
+                        if ((++sc & 15) == 0) {
+                            sd_unlock();
+                            vTaskDelay(1); // 每 16 个文件让出 CPU/SPI 总线，绝不阻塞 Core 1 读字库！
+                            sd_lock();
+                        }
                     }
                     d.close();
                 }
+                sd_unlock();
                 st.total = toc_total;
                 st.full_scanned = true;
                 book_save_count_file(bookId, st.cached, st.total);
+                sd_lock();
             } else {
-                // UI 线程快速判断：若目录里已有 toc.json 说明已有下载进度，标 -1 并立刻唤醒 Core 0 在 0.3s 内算完精确章数！
-                if (SD.exists((dir_path + "/toc.json").c_str())) {
+                // UI 线程快速判断：若目录里已有 toc.tsv / toc.json 说明已有下载进度，标 -1 并立刻唤醒 Core 0 算完精确章数！
+                if (SD.exists((dir_path + "/toc.tsv").c_str()) || SD.exists((dir_path + "/toc.json").c_str())) {
                     st.cached = -1;
                     g_pf5_seq++;
                 }
@@ -1819,6 +1852,7 @@ static BookCacheStat book_get_cache_stat(const String& bookId, bool force_rescan
     } else {
         st.full_scanned = true;
     }
+    sd_unlock();
 
     if (g_stat_mtx && xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(200)) == pdTRUE) {
         g_cache_stats[bookId] = st;
@@ -1829,10 +1863,12 @@ static BookCacheStat book_get_cache_stat(const String& bookId, bool force_rescan
 
 static bool book_download_done(const String& bookId, int total) {
     if (!storage_sd_ok() || total <= 0) return false;
+    sd_lock();
     File f = SD.open(book_cache_dir(bookId) + "/done.flag", "r");
-    if (!f) return false;
+    if (!f) { sd_unlock(); return false; }
     int n = f.readStringUntil('\n').toInt();
     f.close();
+    sd_unlock();
     return n == total;
 }
 static void book_download_done_mark(const String& bookId, int total) {
@@ -2230,65 +2266,94 @@ static String toc_tsv_path(const String& bookId) {
 
 static void toc_tsv_save(const String& bookId, const std::vector<ChapterEntry>& chs, const String& format) {
     if (!storage_sd_ok() || chs.empty()) return;
-    std::string out;
-    out.reserve(chs.size() * 48 + 32);
-    out += "T1\t";
-    out.append(format.c_str(), format.length());
-    out += '\n';
+    // v3.16: 全程在 PSRAM 拼装 2000+ 章目录缓冲，零内部 DRAM 占用！
+    size_t cap = chs.size() * 64 + 256;
+    char* buf = (char*)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM);
+    bool in_psram = (buf != nullptr);
+    if (!buf) buf = (char*)malloc(cap);
+    if (!buf) return;
+    size_t len = 0;
+    auto ensure = [&](size_t add) -> bool {
+        if (len + add <= cap) return true;
+        size_t ncap = max(cap * 2, len + add + 4096);
+        char* nb = in_psram ? (char*)heap_caps_realloc(buf, ncap, MALLOC_CAP_SPIRAM) : (char*)realloc(buf, ncap);
+        if (!nb) return false;
+        buf = nb; cap = ncap;
+        return true;
+    };
+    auto append_mem = [&](const char* s, size_t n) {
+        if (!n || !ensure(n)) return;
+        memcpy(buf + len, s, n);
+        len += n;
+    };
+    auto append_ch = [&](char c) {
+        if (!ensure(1)) return;
+        buf[len++] = c;
+    };
+
+    append_mem("T1\t", 3);
+    append_mem(format.c_str(), format.length());
+    append_ch('\n');
     char idx_buf[16];
     for (const auto& ce : chs) {
-        out.append(ce.chapterUid.c_str(), ce.chapterUid.length());
-        out += '\t';
+        append_mem(ce.chapterUid.c_str(), ce.chapterUid.length());
+        append_ch('\t');
         int n = snprintf(idx_buf, sizeof(idx_buf), "%d", ce.chapterIdx);
-        out.append(idx_buf, n);
-        out += '\t';
+        append_mem(idx_buf, (size_t)n);
+        append_ch('\t');
         const char* ts = ce.title.c_str();
-        for (size_t k = 0; k < ce.title.length(); k++) {
-            char c = ts[k];
-            out += (c == '\t' || c == '\r' || c == '\n') ? ' ' : c;
+        size_t tlen = ce.title.length();
+        if (ensure(tlen)) {
+            for (size_t k = 0; k < tlen; k++) {
+                char c = ts[k];
+                buf[len++] = (c == '\t' || c == '\r' || c == '\n') ? ' ' : c;
+            }
         }
-        out += '\t';
-        out.append(ce.tar.c_str(), ce.tar.length());
+        append_ch('\t');
+        append_mem(ce.tar.c_str(), ce.tar.length());
         if (ce.cloudUid.length()) {
-            out += '\t';
-            out.append(ce.cloudUid.c_str(), ce.cloudUid.length());
-            out += '\t';
+            append_ch('\t');
+            append_mem(ce.cloudUid.c_str(), ce.cloudUid.length());
+            append_ch('\t');
             int n2 = snprintf(idx_buf, sizeof(idx_buf), "%d", ce.cloudIdx);
-            out.append(idx_buf, n2);
-            out += '\t';
+            append_mem(idx_buf, (size_t)n2);
+            append_ch('\t');
             int n3 = snprintf(idx_buf, sizeof(idx_buf), "%d", ce.cloudBaseOff);
-            out.append(idx_buf, n3);
+            append_mem(idx_buf, (size_t)n3);
         }
-        out += '\n';
+        append_ch('\n');
     }
     String path = toc_tsv_path(bookId);
-    if (g_sd_mtx) xSemaphoreTakeRecursive(g_sd_mtx, portMAX_DELAY);
+    sd_lock();
     String tmp = path + ".tmp";
     File w = SD.open(tmp.c_str(), "w");
     if (w) {
-        size_t wn = w.write((const uint8_t*)out.data(), out.size());
+        size_t wn = w.write((const uint8_t*)buf, len);
         w.flush(); w.close();
-        if (wn == out.size()) {
+        if (wn == len) {
             if (SD.exists(path.c_str())) SD.remove(path.c_str());
             SD.rename(tmp.c_str(), path.c_str());
         } else {
             SD.remove(tmp.c_str());
         }
     }
-    if (g_sd_mtx) xSemaphoreGiveRecursive(g_sd_mtx);
+    sd_unlock();
+    free(buf);
 }
 
 static bool toc_tsv_load(const String& bookId, std::vector<ChapterEntry>& out, String& format) {
     if (!storage_sd_ok()) return false;
+    sd_lock();
     File f = SD.open(toc_tsv_path(bookId), "r");
-    if (!f) return false;
+    if (!f) { sd_unlock(); return false; }
     size_t sz = f.size();
-    if (sz < 4 || sz > 2 * 1024 * 1024) { f.close(); return false; }
-    char* buf = (char*)ps_malloc(sz + 1);
+    if (sz < 4 || sz > 2 * 1024 * 1024) { f.close(); sd_unlock(); return false; }
+    char* buf = (char*)heap_caps_malloc(sz + 1, MALLOC_CAP_SPIRAM);
     if (!buf) buf = (char*)malloc(sz + 1);
-    if (!buf) { f.close(); return false; }
+    if (!buf) { f.close(); sd_unlock(); return false; }
     size_t rn = f.read((uint8_t*)buf, sz);
     f.close();
+    sd_unlock();
     buf[rn] = '\0';
 
     size_t pos = 0;
@@ -2369,23 +2434,26 @@ static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out,
     if (!storage_sd_ok()) return false;
     // v3.9: 优先走极速 toc.tsv (~8ms)，缺失时兼容旧 toc.json 并自动升级为 toc.tsv！
     if (toc_tsv_load(bookId, out, format)) return true;
+    sd_lock();
     File f = SD.open(toc_cache_path(bookId), "r");
-    if (!f) return false;
+    if (!f) { sd_unlock(); return false; }
     size_t sz = f.size();
-    if (sz == 0 || sz > 2 * 1024 * 1024) { f.close(); return false; }
-    char* buf = (char*)ps_malloc(sz + 1);
+    if (sz == 0 || sz > 2 * 1024 * 1024) { f.close(); sd_unlock(); return false; }
+    char* buf = (char*)heap_caps_malloc(sz + 1, MALLOC_CAP_SPIRAM);
     if (!buf) buf = (char*)malloc(sz + 1);
     JsonDocument doc;
     DeserializationError e;
     if (buf) {
         size_t rn = f.read((uint8_t*)buf, sz);
         f.close();
+        sd_unlock();
         buf[rn] = '\0';
         e = deserializeJson(doc, buf, rn);
         free(buf);
     } else {
         e = deserializeJson(doc, f);
         f.close();
+        sd_unlock();
     }
     if (e) { out.clear(); return false; }
     format = doc["f"] | "";
@@ -2411,20 +2479,7 @@ static bool toc_cache_load(const String& bookId, std::vector<ChapterEntry>& out,
 
 static void toc_cache_save(const String& bookId, const std::vector<ChapterEntry>& chs, const String& format) {
     if (!storage_sd_ok() || chs.empty()) return;
-    JsonDocument doc;
-    doc["f"] = format;
-    JsonArray arr = doc["c"].to<JsonArray>();
-    for (auto& ce : chs) {
-        JsonObject c = arr.add<JsonObject>();
-        c["u"] = ce.chapterUid; c["t"] = ce.title; c["i"] = ce.chapterIdx;
-        if (ce.tar.length()) c["tar"] = ce.tar;
-        if (ce.cloudUid.length()) {
-            c["cu"] = ce.cloudUid;
-            c["ci"] = ce.cloudIdx;
-            c["co"] = ce.cloudBaseOff;
-        }
-    }
-    sd_atomic_write_json(toc_cache_path(bookId), doc);
+    // v3.16: 仅写极速 PSRAM 缓冲版 toc.tsv，彻底消除 2000 章网文构建 250KB 内部 DRAM JsonDocument 导致 OOM/WiFi 断流！
     toc_tsv_save(bookId, chs, format);
 }
 
@@ -3018,10 +3073,22 @@ static void apply_bg_pull_sync_if_ready() {
         }
     }
     if (!g_bg_sync_ready) return;
-    g_bg_sync_ready = false;
-    weread_api::CloudProgress cp = g_bg_sync_cp;
+    String sync_book;
+    weread_api::CloudProgress cp;
+    if (g_stat_mtx) {
+        if (xSemaphoreTake(g_stat_mtx, pdMS_TO_TICKS(20)) != pdTRUE) return; // 短超时不卡 UI，下帧再消费
+        if (!g_bg_sync_ready) { xSemaphoreGive(g_stat_mtx); return; }
+        g_bg_sync_ready = false;
+        sync_book = g_bg_sync_book;
+        cp = g_bg_sync_cp;
+        xSemaphoreGive(g_stat_mtx);
+    } else {
+        g_bg_sync_ready = false;
+        sync_book = g_bg_sync_book;
+        cp = g_bg_sync_cp;
+    }
 
-    if (g_screen == SCR_READING && g_cur_book.bookId == g_bg_sync_book && !g_chapters.empty()) {
+    if (g_screen == SCR_READING && g_cur_book.bookId == sync_book && !g_chapters.empty()) {
         int cloud_ch_idx = find_cloud_chapter_idx(cp);
         int local_ch_off = calc_current_chapter_offset();
         int rel_cloud_off = (cloud_ch_idx >= 0) ? max(0, cp.chapterOffset - g_chapters[cloud_ch_idx].cloudBaseOff) : cp.chapterOffset;
@@ -5104,7 +5171,6 @@ void setup() {
     g_wifi_mtx = xSemaphoreCreateMutex();
     g_net_mtx = xSemaphoreCreateRecursiveMutex();
     g_stat_mtx = xSemaphoreCreateMutex();
-    g_sd_mtx = xSemaphoreCreateRecursiveMutex();
     g_net_hi_q = xQueueCreate(8, sizeof(NetHiCmd));
     g_shelf_refresh_sem = xSemaphoreCreateBinary();
     g_prefetch_q = xQueueCreate(1, sizeof(PrefetchJob));
