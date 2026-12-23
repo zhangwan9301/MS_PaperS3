@@ -96,7 +96,7 @@ static void blocks_cache_save(const String& bookId, const String& chapterUid, co
 static void render_settings();
 static void handle_settings_touch(int x, int y);
 static void invalidate_prerender() { g_prerender_valid = false; }
-static void sync_with_cloud(bool is_push, bool allow_wifi_connect = true);
+static void sync_with_cloud(bool is_push, bool allow_wifi_connect = true, bool show_ui_bar = true);
 
 // ---------- 触摸事件队列（touch_task → loop，支持点击 + 水平滑动翻页） ----------
 struct TouchPoint { int16_t x, y, dx, dy; bool is_swipe; };
@@ -3202,9 +3202,9 @@ static void apply_bg_pull_sync_if_ready() {
 }
 
 // 双向智能同步：先查云端进度，进度只进不退绝不覆盖手机；同步完若在阅读中立即断 WiFi 省电
-static void sync_with_cloud(bool is_push, bool allow_wifi_connect) {
+static void sync_with_cloud(bool is_push, bool allow_wifi_connect, bool show_ui_bar) {
     if (!g_cur_book.bookId.length() || g_chapters.empty()) return;
-    bool show_bar = (g_screen == SCR_READING && !g_reader_menu_open);
+    bool show_bar = show_ui_bar && (g_screen == SCR_READING && !g_reader_menu_open);
     if (show_bar) draw_sync_bottom_bar(20);
     bool opened_wifi = false;
     if (WiFi.status() != WL_CONNECTED) {
@@ -3590,8 +3590,9 @@ static void do_power_off() {
     g_reader_menu_open = false;
     g_center_tap_pending = false;
     if (g_cur_book.bookId.length()) {
+        g_last_progsave_ms = 0; // v3.21: 关机前强制落盘，绝不被 3s 节流跳过！
         progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
-        if (g_pending_sync) sync_with_cloud(true, true);
+        if (g_pending_sync) sync_with_cloud(true, true, false); // 关机静默同步，不画底部条
     }
     if (WR.cookiesDirty()) { WR.saveCookiesToConfig(); WR.clearCookiesDirty(); }
     WiFi.disconnect(true, false);
@@ -3627,8 +3628,9 @@ static void enter_sleep() {
     g_reader_menu_open = false;
     g_center_tap_pending = false;
 
-    // 1. 先立刻保存本地进度与 state.json，并 0 等待立即把藏书票锁屏画面刷上屏
+    // 1. 先立刻强制保存本地进度与 state.json，并 0 等待立即把藏书票锁屏画面刷上屏
     if (g_cur_book.bookId.length()) {
+        g_last_progsave_ms = 0; // v3.21: 休眠前强制落盘，绝不被 3s 节流跳过！
         progress_save_local(g_cur_book.bookId, g_ch_idx, g_page);
         JsonDocument doc;
         doc["bookId"] = g_cur_book.bookId;
@@ -3637,8 +3639,7 @@ static void enter_sleep() {
         doc["title"] = g_cur_book.title;
         doc["cover"] = g_cur_book.cover;
         doc["format"] = g_format;
-        File w = SD.open("/weread/state.json", "w");
-        if (w) { serializeJson(doc, w); w.close(); }
+        sd_atomic_write_json("/weread/state.json", doc);
     }
 
     canvas.fillSprite(COL_V2_WHITE);
@@ -3689,10 +3690,10 @@ static void enter_sleep() {
     epd_flush(epd_mode_t::epd_quality);
     M5.Display.waitDisplay();
 
-    // 2. 屏幕已经锁好定格后，再静默做最后一次进度同步（用户完全无感），推完立刻断 WiFi 进浅睡
+    // 2. 屏幕已经锁好定格后，再静默做最后一次进度同步（不画底部进度条以免弄花锁屏封面！），推完立刻断 WiFi 进浅睡
     if (g_touch_q) xQueueReset(g_touch_q);
     if (g_cur_book.bookId.length() && g_pending_sync) {
-        sync_with_cloud(true, true);
+        sync_with_cloud(true, true, false);
     }
     if (WR.cookiesDirty()) { WR.saveCookiesToConfig(); WR.clearCookiesDirty(); }
     WiFi.disconnect(true, false);
@@ -3907,6 +3908,7 @@ static void open_chapter(int ch_idx, int page) {
     g_pending_sync = true;
     { long now_ts = (long)time(nullptr); if (now_ts > 1700000000L) g_local_prog_ts = now_ts; }
     progress_mark_dirty();
+    g_pending_sync = true; // v3.21: 换章/跳目录同样打同步脏标，保证随后休眠/关机必推云端！
     trigger_prefetch_next5(b.bookId, g_ch_idx);
     if (g_imgpre_q) xQueueOverwrite(g_imgpre_q, &g_ch_idx);
     Serial.printf("[换章总耗时] ch=%d 缓存=%d 耗时 %lu ms\n", ch_idx + 1, (int)from_cache, millis() - t0);
