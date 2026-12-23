@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [ weread-v2 ]
+    tags: [ 'v*' ]
 
 permissions:
   contents: write
@@ -62,12 +63,25 @@ jobs:
             .pio/build/PaperS3/firmware.bin
 
       - name: Publish public release for direct auto-download
+        if: github.ref == 'refs/heads/weread-v2'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: weread-v2-latest
           name: PaperS3 WeRead v2 (Latest)
           prerelease: true
           make_latest: false
+          files: |
+            .pio/build/PaperS3/papers3-weread-v2-full.bin
+            .pio/build/PaperS3/firmware.bin
+
+      - name: Publish official versioned Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: PaperS3 WeRead ${{ github.ref_name }}
+          prerelease: false
+          make_latest: true
+          generate_release_notes: true
           files: |
             .pio/build/PaperS3/papers3-weread-v2-full.bin
             .pio/build/PaperS3/firmware.bin
