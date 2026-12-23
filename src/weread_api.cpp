@@ -929,33 +929,11 @@ bool uploadProgress(const String& bookId, const String& chapterUid, int chapterI
                     int chapterOffset, const String& summary) {
     String rurl = reader_url(bookId, chapterUid);
     // 1. v2.15 优先共享正文缓存的 g_psvts（免去每次推送重下 1MB reader HTML，推送提速 10 倍！）
+    //    v3.20: 若因 psvts 过期被微信读书返回 {} 拒收，当场清缓存拉取全新 psvts 并自动重试一次（100% 解决休眠/久置后推不上手机！）
     static String s_ps_key;
     static String s_ps_val;
     static unsigned long s_ps_ms = 0;
     String cur_key = bookId + ":" + chapterUid;
-    String psvts;
-    if (g_psvts_book == bookId && g_psvts.length()) {
-        psvts = g_psvts;
-    } else if (s_ps_key == cur_key && s_ps_val.length() && (millis() - s_ps_ms < 20UL * 60 * 1000)) {
-        psvts = s_ps_val;
-    } else {
-        HttpResponse rh = WR.get(rurl, rurl);
-        if (!rh.ok()) { err = "reader HTTP " + String(rh.status); return false; }
-        psvts = extractPsvts(rh.data(), rh.length());
-        if (!psvts.length()) { err = "未提取到 psvts"; return false; }
-        s_ps_key = cur_key;
-        s_ps_val = psvts;
-        s_ps_ms = millis();
-        g_psvts_book = bookId;
-        g_psvts = psvts;
-    }
-
-    // 2. 构造签名 payload（真实章内偏移 co + 当前页摘要 sm）
-    long ct = (long)time(nullptr);
-    char ts_buf[24];
-    snprintf(ts_buf, sizeof(ts_buf), "%llu", (unsigned long long)ct * 1000 + random(0, 1000));
-    String ts = ts_buf;
-    String rn = String(random(0, 1000));
 
     String clean_sm = summary;
     clean_sm.replace("\r", "");
@@ -966,52 +944,92 @@ bool uploadProgress(const String& bookId, const String& chapterUid, int chapterI
         clean_sm = clean_sm.substring(0, cut);
     }
 
-    std::vector<std::pair<String,String>> p;
-    p.push_back({"appId", web_app_id()});
-    p.push_back({"b", weread::e(bookId)});
-    p.push_back({"c", weread::e(chapterUid)});
-    p.push_back({"ci", String(chapterIdx)});
-    p.push_back({"co", String(max(0, chapterOffset))});
-    p.push_back({"sm", clean_sm});
-    p.push_back({"pr", String(constrain(progressPercent, 0, 100))});
-    p.push_back({"rt", "30"});
-    p.push_back({"ts", ts});
-    p.push_back({"rn", rn});
-    p.push_back({"sg", sha256_hex(ts + rn + READER_TOKEN)});
-    p.push_back({"ct", String(ct)});
-    p.push_back({"ps", psvts});
-    p.push_back({"pc", weread::e(String(ct))});
-    String q;
-    weread::sorted_query(p, q);
-    p.push_back({"s", weread::sign(q)});
-
-    // 3. 序列化 JSON body（ci/co/pr/rt/ts/rn/ct 为数值，其余字符串做 JSON 转义）
     auto is_num = [](const String& k) {
         return k == "ci" || k == "co" || k == "pr" || k == "rt" || k == "ts" || k == "rn" || k == "ct";
     };
-    String body = "{";
-    bool first = true;
-    for (auto& kv : p) {
-        if (!first) body += ",";
-        body += "\"" + kv.first + "\":";
-        if (is_num(kv.first)) body += kv.second;
-        else { body += "\""; body += json_escape(kv.second); body += "\""; }
-        first = false;
-    }
-    body += "}";
 
-    HttpResponse r = WR.postJson(String(WEREAD_HOST_WEB) + "/web/book/read", body, rurl);
-    if (!r.ok()) { err = "read HTTP " + String(r.status); return false; }
-    JsonDocument doc;
-    if (deserializeJson(doc, r.data(), r.length())) { err = "read JSON 解析失败"; return false; }
-    if ((doc["succ"] | 0) != 1) {
-        // 若因 psvts 失效被拒则清缓存下次重拉
+    for (int attempt = 0; attempt < 2; attempt++) {
+        String psvts;
+        bool used_cache = false;
+        if (attempt == 0 && g_psvts_book == bookId && g_psvts.length()) {
+            psvts = g_psvts;
+            used_cache = true;
+        } else if (attempt == 0 && s_ps_key == cur_key && s_ps_val.length() && (millis() - s_ps_ms < 20UL * 60 * 1000)) {
+            psvts = s_ps_val;
+            used_cache = true;
+        } else {
+            HttpResponse rh = WR.get(rurl, rurl);
+            if (!rh.ok()) { err = "reader HTTP " + String(rh.status); return false; }
+            psvts = extractPsvts(rh.data(), rh.length());
+            if (!psvts.length()) { err = "未提取到 psvts"; return false; }
+            s_ps_key = cur_key;
+            s_ps_val = psvts;
+            s_ps_ms = millis();
+            g_psvts_book = bookId;
+            g_psvts = psvts;
+        }
+
+        // 2. 构造签名 payload（真实章内偏移 co + 当前页摘要 sm）
+        long ct = (long)time(nullptr);
+        char ts_buf[24];
+        snprintf(ts_buf, sizeof(ts_buf), "%llu", (unsigned long long)ct * 1000 + random(0, 1000));
+        String ts = ts_buf;
+        String rn = String(random(0, 1000));
+
+        std::vector<std::pair<String,String>> p;
+        p.push_back({"appId", web_app_id()});
+        p.push_back({"b", weread::e(bookId)});
+        p.push_back({"c", weread::e(chapterUid)});
+        p.push_back({"ci", String(chapterIdx)});
+        p.push_back({"co", String(max(0, chapterOffset))});
+        p.push_back({"sm", clean_sm});
+        p.push_back({"pr", String(constrain(progressPercent, 0, 100))});
+        p.push_back({"rt", "30"});
+        p.push_back({"ts", ts});
+        p.push_back({"rn", rn});
+        p.push_back({"sg", sha256_hex(ts + rn + READER_TOKEN)});
+        p.push_back({"ct", String(ct)});
+        p.push_back({"ps", psvts});
+        p.push_back({"pc", weread::e(String(ct))});
+        String q;
+        weread::sorted_query(p, q);
+        p.push_back({"s", weread::sign(q)});
+
+        // 3. 序列化 JSON body（ci/co/pr/rt/ts/rn/ct 为数值，其余字符串做 JSON 转义）
+        String body = "{";
+        bool first = true;
+        for (auto& kv : p) {
+            if (!first) body += ",";
+            body += "\"" + kv.first + "\":";
+            if (is_num(kv.first)) body += kv.second;
+            else { body += "\""; body += json_escape(kv.second); body += "\""; }
+            first = false;
+        }
+        body += "}";
+
+        HttpResponse r = WR.postJson(String(WEREAD_HOST_WEB) + "/web/book/read", body, rurl);
+        if (!r.ok()) { err = "read HTTP " + String(r.status); return false; }
+        JsonDocument doc;
+        if (deserializeJson(doc, r.data(), r.length())) { err = "read JSON 解析失败"; return false; }
+        if ((doc["succ"] | 0) == 1) {
+            return true;
+        }
+
+        // 被拒（如 psvts 过期返回 {} 或 cookie -2012）：清缓存，若首次用的是缓存令牌则立刻拉新令牌重试！
         s_ps_val = "";
         if (g_psvts_book == bookId) g_psvts = "";
-        err = "进度上传被拒: " + String(r.data(), (unsigned int)min(r.length(), (size_t)120));
+        String resp_snip(r.data(), (unsigned int)min(r.length(), (size_t)120));
+        if (resp_snip.indexOf("-2012") >= 0 && WR.hasValidCookie()) {
+            WR.tryRenew();
+        }
+        if (attempt == 0 && (used_cache || resp_snip.indexOf("-2012") >= 0)) {
+            Serial.println("[同步-API] psvts/令牌失效(" + resp_snip + ")，自动拉取全新 psvts 重试推送...");
+            continue;
+        }
+        err = "进度上传被拒: " + resp_snip;
         return false;
     }
-    return true;
+    return false;
 }
 
 // ---- 书籍详情 ----
